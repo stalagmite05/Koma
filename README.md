@@ -45,6 +45,7 @@ Each line in `crash.log` looks like:
 | `KOMA-2003` | Watched series indexing failed | Koma could not index one series subfolder, so it skipped it and continued scanning the rest of your library. | Inspect the series named in `crash.log` for unreadable/corrupt archives or unusual filenames. |
 | `KOMA-2004` | Watched folder monitor error | Windows/OS live file watching (`fs.watch`) failed or disconnected (common on external drives, cloud folders, or network mounts). | Startup scanning and manual **Scan Now** still work normally. Re-add the folder if the drive path changed. |
 | `KOMA-2005` | Watched file path outside allowed folder | Koma blocked an attempt to read a file path that is outside your configured watched folders (safety guard). | Re-add the parent manga folder under **Settings → Folders** and run **Scan Now** so chapter paths refresh. |
+| `KOMA-2006` | Folder scanner worker crashed | Koma's isolated background folder scanner hit a native OS/filesystem error (e.g., Windows access violation, corrupt directory entry, or cloud placeholder) on a specific folder. Koma stayed open instead of closing. | Check the folder name and exit code in `crash.log`. Koma automatically pauses scanning that folder so startup stays healthy; once fixed, click **Retry Folder Next Time** on the popup or inspect the folder for bad/cloud-only files. |
 
 ---
 

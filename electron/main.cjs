@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, shell, utilityProcess } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const fs = require('fs');
 const path = require('path');
@@ -10,6 +10,7 @@ const STATE_FILE = 'window-state.json';
 const WATCH_FILE = 'watch-folders.json';
 const BOOT_STATE_FILE = 'boot-state.json';
 const SAFE_MODE_FLAG_FILE = 'safe-mode.json';
+const SKIPPED_SUBDIRS_FILE = 'skipped-watch-subdirs.json';
 let isSafeModeActive = false;
 let disableGpuPref = false;
 let lastBootStep = 'init';
@@ -120,36 +121,6 @@ function saveWatchFolders(folders) {
   }
 }
 
-function cleanStem(filename) {
-  const base = path.basename(filename);
-  const dot = base.lastIndexOf('.');
-  const stem = dot > 0 ? base.slice(0, dot) : base;
-  return stem.replace(/[_-]+/g, ' ').trim() || base;
-}
-
-const COVER_IMAGE_STEM_RE = /^(cover|folder|poster|thumb|thumbnail)$/i;
-
-function isCoverStem(filename) {
-  const base = path.basename(filename);
-  const dot = base.lastIndexOf('.');
-  const stem = (dot > 0 ? base.slice(0, dot) : base).trim();
-  return COVER_IMAGE_STEM_RE.test(stem);
-}
-
-const ZIP_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
-
-async function isFileReadableNow(fullPath) {
-  let fh;
-  try {
-    fh = await fs.promises.open(fullPath, 'r');
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (fh) await fh.close().catch(() => {});
-  }
-}
-
 const SKIPPED_WATCH_DIRS = new Set([
   '__macosx',
   'node_modules',
@@ -164,146 +135,227 @@ const SKIPPED_WATCH_DIRS = new Set([
 const SKIPPED_HIDDEN_RE = /^\.(git|svn|hg|vscode|idea|DS_Store|Trash|stfolder|stversions|sync|thumbnails|_)/i;
 const MAX_WATCH_FILES = 100000;
 
-async function walkWatchedFolder(rootDir) {
-  const resolvedRoot = path.resolve(rootDir);
-  if (!fs.existsSync(resolvedRoot)) return [];
-  const results = [];
-  let scannedCount = 0;
-  let lastProgressLogAt = 0;
-  let hitCap = false;
+function readSkippedWatchSubdirs() {
+  try {
+    const file = path.join(app.getPath('userData'), SKIPPED_SUBDIRS_FILE);
+    if (!fs.existsSync(file)) return [];
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    return dedupeWatchFolders(parsed);
+  } catch {
+    return [];
+  }
+}
 
-  async function walk(dir, depth) {
-    if (depth > 8 || results.length >= MAX_WATCH_FILES) return;
-    let entries;
+function saveSkippedWatchSubdirs(list) {
+  try {
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    const unique = dedupeWatchFolders(list);
+    fs.writeFileSync(path.join(dir, SKIPPED_SUBDIRS_FILE), JSON.stringify(unique, null, 2), 'utf8');
+    return unique;
+  } catch {
+    return list;
+  }
+}
+
+function addSkippedWatchSubdir(subdirPath) {
+  if (!subdirPath || typeof subdirPath !== 'string') return;
+  const current = readSkippedWatchSubdirs();
+  const key = normalizePathForCompare(subdirPath);
+  if (current.some((p) => normalizePathForCompare(p) === key)) return;
+  saveSkippedWatchSubdirs([...current, subdirPath]);
+}
+
+function removeSkippedWatchSubdir(subdirPath) {
+  if (!subdirPath || typeof subdirPath !== 'string') return;
+  const key = normalizePathForCompare(subdirPath);
+  saveSkippedWatchSubdirs(readSkippedWatchSubdirs().filter((p) => normalizePathForCompare(p) !== key));
+}
+
+function clearSkippedUnderRoot(rootDir) {
+  if (!rootDir || typeof rootDir !== 'string') return;
+  saveSkippedWatchSubdirs(
+    readSkippedWatchSubdirs().filter((p) => !isPathInside(p, rootDir, true))
+  );
+}
+
+function resolveTopLevelSubdir(targetPath, watchedFolders) {
+  if (!targetPath || typeof targetPath !== 'string') return null;
+  const resolved = path.resolve(targetPath);
+  for (const root of watchedFolders) {
+    const resolvedRoot = path.resolve(root);
+    if (!isPathInside(resolved, resolvedRoot, false)) continue;
+    const rel = path.relative(resolvedRoot, resolved);
+    const first = rel.split(path.sep).filter(Boolean)[0];
+    if (first) return path.join(resolvedRoot, first);
+  }
+  return null;
+}
+
+function formatExitCode(exitCode) {
+  const num = Number(exitCode);
+  if (!Number.isFinite(num)) return String(exitCode);
+  const unsignedHex = (num >>> 0).toString(16).toUpperCase().padStart(8, '0');
+  return num < 0 || num > 255 ? `${num} (0x${unsignedHex})` : String(num);
+}
+
+function showScannerCrashPopup(offendingPath, exitCodeLabel, lastOp, lastPath) {
+  const label = offendingPath ? path.basename(offendingPath) : 'a watched folder';
+  const detail =
+    `Crash Code: KOMA-2006\n` +
+    `Folder paused: ${offendingPath || lastPath || 'unknown'}\n` +
+    `Last operation: ${lastOp || 'unknown'}\n` +
+    `Worker exit code: ${exitCodeLabel}\n\n` +
+    `Koma stayed open and paused scanning this folder so your library can load safely. ` +
+    `Details were saved to crash.log.`;
+
+  if (!app.isReady()) return;
+  const targetPromise =
+    mainWindow && !mainWindow.isDestroyed()
+      ? dialog.showMessageBox(mainWindow, {
+          type: 'warning',
+          title: 'Folder Scanner Stopped (KOMA-2006)',
+          message: `[KOMA-2006] Koma's folder scanner stopped on "${label}".`,
+          detail,
+          buttons: ['OK', 'Open Log Folder', 'Retry Folder Next Time'],
+          defaultId: 0,
+        })
+      : dialog.showMessageBox({
+          type: 'warning',
+          title: 'Folder Scanner Stopped (KOMA-2006)',
+          message: `[KOMA-2006] Koma's folder scanner stopped on "${label}".`,
+          detail,
+          buttons: ['OK', 'Open Log Folder', 'Retry Folder Next Time'],
+          defaultId: 0,
+        });
+
+  targetPromise
+    .then((res) => {
+      if (res.response === 1) {
+        const dir = app.getPath('userData');
+        fs.mkdirSync(dir, { recursive: true });
+        void shell.openPath(dir);
+      } else if (res.response === 2 && offendingPath) {
+        removeSkippedWatchSubdir(offendingPath);
+      }
+    })
+    .catch(() => {});
+}
+
+function runIsolatedWatchScan(folders) {
+  return new Promise((resolve) => {
+    const scanStart = Date.now();
+    const skippedSubdirs = readSkippedWatchSubdirs();
+    const collectedFiles = [];
+    let lastOp = 'starting';
+    let lastPath = '';
+    let lastLogDepth0 = '';
+    let lastProgressCount = 0;
+    let settled = false;
+    let doneReceived = false;
+    let timeoutId = null;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      resolve(result);
+    };
+
+    const scannerScript = path.join(__dirname, 'watch-scanner.cjs');
+    let child;
     try {
-      entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    } catch {
+      child = utilityProcess.fork(scannerScript, [], {
+        serviceName: 'Koma Watch Scanner',
+      });
+    } catch (err) {
+      appendCrashCode('KOMA-2006', `Failed to fork watch scanner: ${err?.stack || err}`);
+      finish({ folders, files: [] });
       return;
     }
 
-    entries.sort((a, b) => ZIP_COLLATOR.compare(a.name, b.name));
-
-    for (const entry of entries) {
-      if (results.length >= MAX_WATCH_FILES) {
-        hitCap = true;
-        break;
-      }
-      if (
-        SKIPPED_HIDDEN_RE.test(entry.name) ||
-        SKIPPED_WATCH_DIRS.has(entry.name.toLowerCase())
-      ) {
-        continue;
-      }
-      // Explicitly skip symlinks/junctions to prevent Windows reparse-point loops or crashes
-      if (entry.isSymbolicLink()) continue;
-
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (depth === 0) {
-          setBootStep(`ipc:scan-subdir:${entry.name.slice(0, 120)}`);
-        }
-        await walk(fullPath, depth + 1);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-
-      const ext = path.extname(entry.name).toLowerCase();
-      if (TEMP_DOWNLOAD_EXTS.has(ext)) continue;
-
-      const isArchiveOrBook = ARCHIVE_BOOK_EXTS.has(ext);
-      const isImage = IMAGE_EXTS.has(ext);
-      if (!isArchiveOrBook && !isImage) continue;
-
-      let stat;
+    timeoutId = setTimeout(() => {
+      appendCrashCode(
+        'KOMA-2006',
+        `Watch scanner timed out after 120s at op=${lastOp} path="${lastPath}" (${collectedFiles.length} files)`
+      );
       try {
-        stat = await fs.promises.stat(fullPath);
+        child.kill();
       } catch {
-        continue;
+        // Ignore kill error
       }
-      if (!stat || stat.size <= 0) continue;
-      // Only test file readability on files modified within the last 4 seconds
-      if (Date.now() - stat.mtimeMs < 4000 && !(await isFileReadableNow(fullPath))) continue;
+      const offending = resolveTopLevelSubdir(lastPath, folders);
+      if (offending) addSkippedWatchSubdir(offending);
+      showScannerCrashPopup(offending, 'timeout (120s)', lastOp, lastPath);
+      finish({ folders, files: collectedFiles });
+    }, 120000);
 
-      const relPath = path.relative(resolvedRoot, fullPath);
-      const relParts = relPath.split(path.sep).filter(Boolean);
-      if (relParts.length === 0) continue;
-
-      // Top-level subfolder becomes the series; top-level loose archive becomes its own series.
-      let seriesTitle;
-      let seriesKey;
-      if (relParts.length === 1) {
-        if (isImage) {
-          seriesTitle = path.basename(resolvedRoot) || 'Manga Folder';
-          seriesKey = `watch::${resolvedRoot}`;
-        } else {
-          seriesTitle = cleanStem(entry.name);
-          seriesKey = `watch::${resolvedRoot}::${seriesTitle.toLowerCase()}`;
+    child.on('message', (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'progress') {
+        lastOp = msg.op || lastOp;
+        lastPath = msg.path || lastPath;
+        const depth = typeof msg.depth === 'number' ? msg.depth : 2;
+        const count = typeof msg.count === 'number' ? msg.count : collectedFiles.length;
+        // Always keep boot-state.json updated with exact path for depth <= 1
+        if (depth <= 1 && lastPath) {
+          writeBootState(`ipc:scan:${lastOp}:${lastPath}`);
         }
-      } else {
-        seriesTitle = relParts[0];
-        seriesKey = `watch::${resolvedRoot}::${relParts[0].toLowerCase()}`;
+        if (depth === 0 && lastPath && lastPath !== lastLogDepth0) {
+          lastLogDepth0 = lastPath;
+          appendTrace('STEP', `ipc:scan-subdir:${path.basename(lastPath)} (${lastOp})`);
+        } else if (depth === -1 && lastPath) {
+          appendTrace('STEP', `ipc:scan-${lastOp}:${lastPath}`);
+        } else if (count - lastProgressCount >= 2000) {
+          lastProgressCount = count;
+          appendTrace('STEP', `ipc:scan-progress:${count} files`);
+        }
+        return;
       }
-
-      const parentRelDir = relParts.length > 1 ? relParts.slice(0, -1).join('/') : '';
-      const isCoverImage = isImage && relParts.length === 2 && isCoverStem(entry.name);
-      const nestedPrefix =
-        !isImage && relParts.length >= 3
-          ? relParts
-              .slice(1, -1)
-              .join(' / ')
-              .replace(/[_-]+/g, ' ')
-              .trim()
-          : '';
-      const baseStem = cleanStem(entry.name);
-      const archiveChapterName =
-        nestedPrefix && !baseStem.toLowerCase().includes(nestedPrefix.toLowerCase())
-          ? `${nestedPrefix} — ${baseStem}`
-          : baseStem;
-      const imgLeafDir = relParts.length >= 2 ? relParts[relParts.length - 2] : seriesTitle;
-      const imgNestedPrefix =
-        isImage && relParts.length >= 4
-          ? relParts
-              .slice(1, -2)
-              .join(' / ')
-              .replace(/[_-]+/g, ' ')
-              .trim()
-          : '';
-      const imgChapterName =
-        imgNestedPrefix && !imgLeafDir.toLowerCase().includes(imgNestedPrefix.toLowerCase())
-          ? `${imgNestedPrefix} — ${imgLeafDir}`
-          : imgLeafDir;
-
-      results.push({
-        rootDir: resolvedRoot,
-        fullPath,
-        relativePath: relPath.replace(/\\/g, '/'),
-        name: entry.name,
-        size: stat.size,
-        mtimeMs: Math.round(stat.mtimeMs),
-        seriesKey,
-        seriesTitle,
-        isImage,
-        isCoverImage,
-        chapterGroupKey: isImage && !isCoverImage ? `${seriesKey}::img::${parentRelDir}` : undefined,
-        chapterName: isImage ? imgChapterName : archiveChapterName,
-      });
-
-      scannedCount += 1;
-      if (results.length - lastProgressLogAt >= 2000) {
-        lastProgressLogAt = results.length;
-        setBootStep(`ipc:scan-progress:${results.length} files`);
+      if (msg.type === 'chunk' && Array.isArray(msg.files)) {
+        for (let i = 0; i < msg.files.length; i++) {
+          collectedFiles.push(msg.files[i]);
+        }
+        return;
       }
-      if (scannedCount % 120 === 0) {
-        await new Promise((resolve) => setImmediate(resolve));
+      if (msg.type === 'error') {
+        appendCrashCode('KOMA-2003', `Scanner worker error at op=${lastOp} path="${lastPath}": ${msg.message}`);
+        return;
       }
-    }
-  }
+      if (msg.type === 'done') {
+        doneReceived = true;
+        if (msg.hitCap) {
+          appendCrashCode('KOMA-2004', `Watch scan reached ${MAX_WATCH_FILES} file limit`);
+        }
+        setBootStep(`ipc:scan-watch-folders:done (${collectedFiles.length} files in ${Date.now() - scanStart}ms)`);
+        finish({ folders, files: collectedFiles });
+      }
+    });
 
-  await walk(resolvedRoot, 0);
-  if (hitCap) {
-    appendCrashCode('KOMA-2004', `Watch scan reached ${MAX_WATCH_FILES} file limit on ${resolvedRoot}`);
-  }
-  return results;
+    child.on('exit', (exitCode) => {
+      if (doneReceived) return;
+      const codeLabel = formatExitCode(exitCode);
+      const offending = resolveTopLevelSubdir(lastPath, folders);
+      appendCrashCode(
+        'KOMA-2006',
+        `Scanner worker exited unexpectedly (code=${codeLabel}) at op=${lastOp} path="${lastPath}" offending="${offending || ''}" collected=${collectedFiles.length}`
+      );
+      if (offending) {
+        addSkippedWatchSubdir(offending);
+      }
+      showScannerCrashPopup(offending, codeLabel, lastOp, lastPath);
+      setBootStep(`ipc:scan-watch-folders:recovered (${collectedFiles.length} files)`);
+      finish({ folders, files: collectedFiles });
+    });
+
+    child.postMessage({
+      type: 'scan',
+      folders,
+      skippedSubdirs,
+      maxFiles: MAX_WATCH_FILES,
+    });
+  });
 }
 
 // Lightweight polling replaces recursive fs.watch() to avoid native Windows/libuv
@@ -336,10 +388,10 @@ async function computeQuickDirSignature(rootDir) {
       count += 1;
       if (sampleNames.length < 200) sampleNames.push(entry.name);
       try {
-        const st = await fs.promises.stat(path.join(rootDir, entry.name));
+        const st = await fs.promises.lstat(path.join(rootDir, entry.name));
         if (st.mtimeMs > maxMtime) maxMtime = Math.round(st.mtimeMs);
       } catch {
-        // Ignore transient entry stat error
+        // Ignore transient entry lstat error
       }
     }
     return `${count}:${maxMtime}:${sampleNames.join('|')}`;
@@ -573,6 +625,7 @@ function registerIpcHandlers() {
     const updated = saveWatchFolders(
       readWatchFolders().filter((p) => normalizePathForCompare(p) !== target)
     );
+    clearSkippedUnderRoot(folderPath);
     syncFolderWatchers();
     return updated;
   });
@@ -580,25 +633,13 @@ function registerIpcHandlers() {
   ipcMain.handle('koma:scan-watch-folders', async () => {
     if (activeWatchScanPromise) return activeWatchScanPromise;
     activeWatchScanPromise = (async () => {
-      const scanStart = Date.now();
       setBootStep('ipc:scan-watch-folders:start');
       const folders = readWatchFolders();
-      const files = [];
-      try {
-        for (const dir of folders) {
-          setBootStep(`ipc:scan-dir:${dir}`);
-          const found = await walkWatchedFolder(dir);
-          for (let i = 0; i < found.length; i++) {
-            files.push(found[i]);
-          }
-          setBootStep(`ipc:scan-dir:done:${dir} (${found.length} files)`);
-        }
-      } catch (err) {
-        appendCrashCode('KOMA-2003', `scan-watch-folders failed: ${err?.stack || err}`);
+      if (folders.length === 0) {
+        setBootStep('ipc:scan-watch-folders:done (0 files)');
         return { folders, files: [] };
       }
-      setBootStep(`ipc:scan-watch-folders:done (${files.length} files in ${Date.now() - scanStart}ms)`);
-      return { folders, files };
+      return await runIsolatedWatchScan(folders);
     })().finally(() => {
       activeWatchScanPromise = null;
     });
@@ -1246,9 +1287,13 @@ if (!gotSingleInstanceLock) {
       `Koma v${app.getVersion()} starting (platform=${process.platform} arch=${process.arch} electron=${process.versions.electron} userData=${app.getPath('userData')})`
     );
 
+    const pref = readSafeModePref();
     const previousBoot = readBootState();
-    if (process.argv.includes('--safe-mode')) {
+    if (process.argv.includes('--safe-mode') || pref.nextLaunchSafeMode) {
       isSafeModeActive = true;
+      if (pref.nextLaunchSafeMode) {
+        writeSafeModePref({ nextLaunchSafeMode: false });
+      }
     } else if (previousBoot) {
       const prevStep = previousBoot.step || 'unknown';
       appendCrashCode('KOMA-1009', `Previous launch closed unexpectedly at step="${prevStep}"`);
@@ -1269,7 +1314,7 @@ if (!gotSingleInstanceLock) {
           isSafeModeActive = true;
         } else if (res.response === 0) {
           isSafeModeActive = true;
-          writeSafeModePref({ disableGpu: true });
+          writeSafeModePref({ disableGpu: true, nextLaunchSafeMode: !disableGpuPref });
           if (!disableGpuPref) {
             appendTrace('BOOT', 'relaunching with --safe-mode to disable GPU acceleration');
             clearBootState();
@@ -1278,7 +1323,7 @@ if (!gotSingleInstanceLock) {
             return;
           }
         } else {
-          writeSafeModePref({ disableGpu: false });
+          writeSafeModePref({ disableGpu: false, nextLaunchSafeMode: false });
         }
       } catch {
         isSafeModeActive = true;

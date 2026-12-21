@@ -15,6 +15,7 @@ export type CrashCode =
   | 'KOMA-2003'
   | 'KOMA-2004'
   | 'KOMA-2005'
+  | 'KOMA-2006'
   | 'KOMA-3001'
   | 'KOMA-3002'
   | 'KOMA-3003'
@@ -40,6 +41,7 @@ export const CRASH_CODE_LABELS: Record<CrashCode, string> = {
   'KOMA-2003': 'Watched series indexing failed',
   'KOMA-2004': 'Watched folder monitor error',
   'KOMA-2005': 'Watched file path outside allowed folder',
+  'KOMA-2006': 'Folder scanner worker crashed',
   'KOMA-3001': 'Archive exceeds safe memory limit',
   'KOMA-3002': 'CBZ cover preview failed',
   'KOMA-3003': 'Watched file read error',
