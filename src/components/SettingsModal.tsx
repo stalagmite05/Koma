@@ -4,6 +4,7 @@ import {
   Database,
   Download,
   FolderOpen,
+  FolderSync,
   HardDrive,
   Image as ImageIcon,
   Keyboard,
@@ -24,6 +25,7 @@ import {
   isDesktopApp,
   openDesktopStorageFolder,
 } from '../utils/desktopBridge';
+import type { WatchFolderEntry } from '../utils/watchFolders';
 import {
   ComicLayoutMode,
   DEFAULT_KEYBINDS,
@@ -53,6 +55,10 @@ interface SettingsModalProps {
   onUpdateKeybind: (action: KeybindAction, key: string) => void;
   onResetKeybinds: () => void;
   desktopUpdateStatus?: DesktopUpdateStatus;
+  watchFolders?: WatchFolderEntry[];
+  isScanningWatch?: boolean;
+  onAddWatchFolder?: () => void;
+  onScanWatchFolders?: () => void;
   onExportBackup: () => void;
   onImportBackup: (file: File) => void;
   onOpenStorageExplorer: () => void;
@@ -192,6 +198,10 @@ export function SettingsModal({
   onUpdateKeybind,
   onResetKeybinds,
   desktopUpdateStatus,
+  watchFolders = [],
+  isScanningWatch = false,
+  onAddWatchFolder,
+  onScanWatchFolders,
   onExportBackup,
   onImportBackup,
   onOpenStorageExplorer,
@@ -801,6 +811,43 @@ export function SettingsModal({
                         </button>
                       </div>
                     </div>
+
+                    {onAddWatchFolder && (
+                      <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-white/[0.07]">
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-[#D4D4D8]">
+                            Auto-Watch Manga Folders ({watchFolders.length})
+                          </p>
+                          <p className="text-[11px] text-[#71717A]">
+                            Pick a parent folder with a subfolder per series to auto-import new releases
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {watchFolders.length > 0 && onScanWatchFolders && (
+                            <button
+                              type="button"
+                              disabled={isScanningWatch}
+                              onClick={onScanWatchFolders}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#F4F4F5] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md cursor-pointer disabled:opacity-60"
+                            >
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${isScanningWatch ? 'animate-spin text-[#E11D48]' : ''}`}
+                                aria-hidden="true"
+                              />
+                              <span>{isScanningWatch ? 'Scanning…' : 'Scan Now'}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={onAddWatchFolder}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#F4F4F5] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md cursor-pointer"
+                          >
+                            <FolderSync className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />
+                            <span>Add Watch Folder</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </section>
 

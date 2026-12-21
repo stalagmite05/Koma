@@ -7,15 +7,48 @@ export type DesktopUpdateStatus =
   | { state: 'up-to-date'; version?: string }
   | { state: 'error'; message: string };
 
+export interface DesktopWatchedFileDescriptor {
+  rootDir: string;
+  fullPath: string;
+  relativePath: string;
+  name: string;
+  size: number;
+  mtimeMs: number;
+  seriesKey: string;
+  seriesTitle: string;
+  isImage: boolean;
+  isCoverImage?: boolean;
+  chapterGroupKey?: string;
+  chapterName: string;
+}
+
+export interface DesktopWatchScanResult {
+  folders: string[];
+  files: DesktopWatchedFileDescriptor[];
+}
+
+export interface DesktopWatchAddResult {
+  canceled: boolean;
+  added?: string;
+  folders: string[];
+}
+
 interface KomaDesktopApi {
   isDesktopApp?: boolean;
   platform?: string;
   getAppVersion?: () => Promise<string>;
   getStoragePath?: () => Promise<string>;
   openStorageFolder?: () => Promise<boolean>;
+  openFolderPath?: (folderPath: string) => Promise<boolean>;
   checkForAppUpdates?: () => Promise<{ started: boolean; reason?: string }>;
   installAppUpdate?: () => Promise<void>;
   onAppUpdateStatus?: (cb: (status: DesktopUpdateStatus) => void) => () => void;
+  getWatchFolders?: () => Promise<string[]>;
+  addWatchFolder?: () => Promise<DesktopWatchAddResult>;
+  removeWatchFolder?: (folderPath: string) => Promise<string[]>;
+  scanWatchFolders?: () => Promise<DesktopWatchScanResult>;
+  readWatchFile?: (filePath: string) => Promise<Uint8Array>;
+  onWatchFolderChanged?: (cb: (payload: { rootDir: string }) => void) => () => void;
 }
 
 function getBridge(): KomaDesktopApi | null {
@@ -58,6 +91,16 @@ export async function openDesktopStorageFolder(): Promise<boolean> {
   }
 }
 
+export async function openDesktopFolderPath(folderPath: string): Promise<boolean> {
+  const api = getBridge();
+  if (!api?.openFolderPath) return false;
+  try {
+    return await api.openFolderPath(folderPath);
+  } catch {
+    return false;
+  }
+}
+
 export async function checkForDesktopUpdates(): Promise<{ started: boolean; reason?: string }> {
   const api = getBridge();
   if (!api?.checkForAppUpdates) {
@@ -86,3 +129,52 @@ export function subscribeDesktopUpdateStatus(
   if (!api?.onAppUpdateStatus) return () => {};
   return api.onAppUpdateStatus(cb);
 }
+
+export async function getDesktopWatchFolders(): Promise<string[]> {
+  const api = getBridge();
+  if (!api?.getWatchFolders) return [];
+  try {
+    return await api.getWatchFolders();
+  } catch {
+    return [];
+  }
+}
+
+export async function addDesktopWatchFolder(): Promise<DesktopWatchAddResult> {
+  const api = getBridge();
+  if (!api?.addWatchFolder) return { canceled: true, folders: [] };
+  return await api.addWatchFolder();
+}
+
+export async function removeDesktopWatchFolder(folderPath: string): Promise<string[]> {
+  const api = getBridge();
+  if (!api?.removeWatchFolder) return [];
+  try {
+    return await api.removeWatchFolder(folderPath);
+  } catch {
+    return [];
+  }
+}
+
+export async function scanDesktopWatchFolders(): Promise<DesktopWatchScanResult> {
+  const api = getBridge();
+  if (!api?.scanWatchFolders) return { folders: [], files: [] };
+  return await api.scanWatchFolders();
+}
+
+export async function readDesktopWatchFile(filePath: string): Promise<Uint8Array> {
+  const api = getBridge();
+  if (!api?.readWatchFile) {
+    throw new Error('Watch file reading is only available in the desktop app.');
+  }
+  return await api.readWatchFile(filePath);
+}
+
+export function subscribeWatchFolderChanged(
+  cb: (payload: { rootDir: string }) => void
+): () => void {
+  const api = getBridge();
+  if (!api?.onWatchFolderChanged) return () => {};
+  return api.onWatchFolderChanged(cb);
+}
+

@@ -181,6 +181,7 @@ export interface Series {
   addedAt?: number;
   defaultDirection?: ReadingDirection;
   volume?: string;
+  watchKey?: string;
 }
 
 export interface SeriesMeta {

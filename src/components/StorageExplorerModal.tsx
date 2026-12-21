@@ -10,7 +10,9 @@ import {
   FileArchive,
   FileText,
   FolderOpen,
+  FolderSync,
   HardDrive,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -20,12 +22,19 @@ import { Chapter, Series } from '../types/reader';
 import {
   getDesktopStoragePath,
   isDesktopApp,
+  openDesktopFolderPath,
   openDesktopStorageFolder,
 } from '../utils/desktopBridge';
 import { getStoredSeriesSizeMap } from '../utils/idbStore';
+import type { WatchFolderEntry } from '../utils/watchFolders';
 
 interface StorageExplorerModalProps {
   seriesList: Series[];
+  watchFolders?: WatchFolderEntry[];
+  isScanningWatch?: boolean;
+  onAddWatchFolder?: () => void;
+  onRemoveWatchFolder?: (folderId: string) => void;
+  onScanWatchFolders?: (forceRootId?: string) => void;
   onOpenChapter: (seriesId: string, chapterId: string) => void;
   onDeleteSeries: (seriesId: string) => void;
   onPickFiles: () => void;
@@ -97,6 +106,11 @@ async function exportChapterFile(seriesTitle: string, chapter: Chapter): Promise
 
 export function StorageExplorerModal({
   seriesList,
+  watchFolders = [],
+  isScanningWatch = false,
+  onAddWatchFolder,
+  onRemoveWatchFolder,
+  onScanWatchFolders,
   onOpenChapter,
   onDeleteSeries,
   onPickFiles,
@@ -304,8 +318,114 @@ export function StorageExplorerModal({
           </div>
         </div>
 
-        {/* Series & Chapter Tree */}
-        <div className="flex-1 overflow-y-auto koma-scroll p-6 space-y-2.5">
+        {/* Series & Chapter Tree + Watched Folders */}
+        <div className="flex-1 overflow-y-auto koma-scroll p-6 space-y-5">
+          {onAddWatchFolder && (
+            <section className="rounded-lg border border-white/[0.09] bg-[#101014] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <FolderSync className="w-4 h-4 text-[#E11D48] shrink-0" aria-hidden="true" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-white">
+                      Auto-Watch Manga Folders
+                    </h3>
+                    {watchFolders.length > 0 && (
+                      <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-[#E11D48]/15 text-[#FDA4AF] border border-[#E11D48]/30">
+                        {watchFolders.length} active
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-[#71717A]">
+                    Select your main manga folder with a subfolder for each series — Koma automatically imports new series and chapters as they arrive.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {watchFolders.length > 0 && onScanWatchFolders && (
+                    <button
+                      type="button"
+                      disabled={isScanningWatch}
+                      onClick={() => onScanWatchFolders()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#F4F4F5] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${isScanningWatch ? 'animate-spin text-[#E11D48]' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{isScanningWatch ? 'Scanning…' : 'Scan Now'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onAddWatchFolder}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#E11D48] hover:bg-[#BE123C] rounded-md cursor-pointer"
+                  >
+                    <FolderSync className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Add Watch Folder</span>
+                  </button>
+                </div>
+              </div>
+
+              {watchFolders.length > 0 && (
+                <div className="divide-y divide-white/[0.06] rounded-md border border-white/[0.08] bg-[#0C0C0E]">
+                  {watchFolders.map((folder) => (
+                    <div
+                      key={folder.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-[#F4F4F5] truncate">{folder.name}</span>
+                          {folder.needsPermission && (
+                            <span className="px-1.5 py-0.5 text-[10px] rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                              Click Scan Now to grant access
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] font-mono text-[#71717A] truncate">
+                          {folder.path || 'Browser folder watch (Chrome/Edge permission)'}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {inDesktop && folder.path && (
+                          <button
+                            type="button"
+                            onClick={() => void openDesktopFolderPath(folder.path!)}
+                            className="px-2 py-1 rounded bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.09] text-[#D4D4D8] cursor-pointer"
+                          >
+                            Open
+                          </button>
+                        )}
+                        {onScanWatchFolders && (
+                          <button
+                            type="button"
+                            disabled={isScanningWatch}
+                            onClick={() => onScanWatchFolders(folder.id)}
+                            title="Re-scan all files in this folder"
+                            className="px-2 py-1 rounded bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.09] text-[#D4D4D8] cursor-pointer disabled:opacity-50"
+                          >
+                            Rescan
+                          </button>
+                        )}
+                        {onRemoveWatchFolder && (
+                          <button
+                            type="button"
+                            onClick={() => onRemoveWatchFolder(folder.id)}
+                            aria-label={`Remove watched folder ${folder.name}`}
+                            className="p-1.5 rounded text-[#71717A] hover:text-[#FDA4AF] hover:bg-[#E11D48]/15 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          <div className="space-y-2.5">
           {filteredSeries.length === 0 ? (
             <div className="py-12 text-center space-y-2 border border-dashed border-white/[0.1] rounded-lg bg-[#0C0C0E]/40">
               <p className="text-sm text-[#D4D4D8]">
@@ -470,6 +590,7 @@ export function StorageExplorerModal({
               );
             })
           )}
+          </div>
         </div>
       </div>
     </div>

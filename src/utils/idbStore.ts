@@ -51,6 +51,7 @@ interface StoredSeriesRecord {
   chapters: StoredChapter[];
   defaultDirection?: Series['defaultDirection'];
   volume?: string;
+  watchKey?: string;
   savedAt: number;
 }
 
@@ -160,6 +161,7 @@ export async function persistLocalSeries(series: Series): Promise<void> {
       chapters: storedChapters,
       defaultDirection: series.defaultDirection,
       volume: series.volume,
+      watchKey: series.watchKey,
       savedAt: series.addedAt ?? Date.now(),
     };
 
@@ -259,6 +261,7 @@ export async function loadPersistedLocalSeries(): Promise<{
         addedAt: rec.savedAt,
         defaultDirection: rec.defaultDirection,
         volume: rec.volume,
+        watchKey: rec.watchKey,
       };
     });
 

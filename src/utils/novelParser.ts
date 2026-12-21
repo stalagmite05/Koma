@@ -916,9 +916,48 @@ export async function importLightNovelFiles(
   files: File[],
   onProgress?: (msg: string) => void
 ): Promise<ParsedNovelResult> {
-  const epubFiles = files.filter((f) => /\.epub$/i.test(f.name));
-  if (epubFiles.length > 0) {
+  const epubFiles = files
+    .filter((f) => /\.epub$/i.test(f.name))
+    .sort((a, b) => naturalCompare(a.name, b.name));
+
+  if (epubFiles.length === 1) {
     return parseEpubFile(epubFiles[0], onProgress);
+  }
+
+  if (epubFiles.length > 1) {
+    const combinedChapters: Chapter[] = [];
+    const combinedUrls: string[] = [];
+    let primary: ParsedNovelResult | null = null;
+
+    for (let i = 0; i < epubFiles.length; i++) {
+      const epubFile = epubFiles[i];
+      onProgress?.(`Opening ${epubFile.name} (${i + 1}/${epubFiles.length})...`);
+      const parsed = await parseEpubFile(epubFile, onProgress);
+      if (!primary) primary = parsed;
+      const volLabel = stripExtension(epubFile.name).replace(/[_-]+/g, ' ').trim();
+      const prefixed = parsed.series.chapters.map((ch) => ({
+        ...ch,
+        name:
+          volLabel && !ch.name.toLowerCase().includes(volLabel.toLowerCase())
+            ? `${volLabel} — ${ch.name}`
+            : ch.name,
+      }));
+      combinedChapters.push(...prefixed);
+      combinedUrls.push(...parsed.objectUrls);
+    }
+
+    if (!primary || combinedChapters.length === 0) {
+      throw new Error('No readable chapters were found inside those EPUB files.');
+    }
+
+    return {
+      series: {
+        ...primary.series,
+        chapters: combinedChapters,
+        description: `${epubFiles.length} EPUB volumes (${combinedChapters.length} chapters) imported locally.`,
+      },
+      objectUrls: combinedUrls,
+    };
   }
 
   const textFiles = files

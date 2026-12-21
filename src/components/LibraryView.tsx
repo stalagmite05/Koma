@@ -8,6 +8,7 @@ import {
   Download,
   FilePlus2,
   FolderOpen,
+  FolderSync,
   GripVertical,
   HardDrive,
   Heart,
@@ -36,6 +37,7 @@ import {
 } from '../types/reader';
 import { estimateNovelPages, getSeriesWordAndPageCounts } from '../utils/anilist';
 import { ProgressMap, SeriesMetaMap } from '../utils/storage';
+import type { WatchFolderEntry } from '../utils/watchFolders';
 
 interface LibraryViewProps {
   seriesList: Series[];
@@ -66,6 +68,10 @@ interface LibraryViewProps {
   onDropFiles: (files: FileList) => void;
   onDeleteSeries: (seriesId: string) => void;
   onOpenStorageExplorer: () => void;
+  watchFolders?: WatchFolderEntry[];
+  isScanningWatch?: boolean;
+  onAddWatchFolder?: () => void;
+  onScanWatchFolders?: () => void;
   onOpenBrowse: () => void;
   onExportBackup: () => void;
   onImportBackup: (file: File) => void;
@@ -141,6 +147,10 @@ export function LibraryView({
   onDropFiles,
   onDeleteSeries,
   onOpenStorageExplorer,
+  watchFolders = [],
+  isScanningWatch = false,
+  onAddWatchFolder,
+  onScanWatchFolders,
   onOpenBrowse,
   onExportBackup,
   onImportBackup,
@@ -706,6 +716,16 @@ export function LibraryView({
                 <FolderOpen className="w-4 h-4" aria-hidden="true" />
                 <span>Open Manga Folder</span>
               </button>
+              {onAddWatchFolder && (
+                <button
+                  type="button"
+                  onClick={onAddWatchFolder}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-[#F4F4F5] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md transition-colors cursor-pointer"
+                >
+                  <FolderSync className="w-4 h-4 text-[#E11D48]" aria-hidden="true" />
+                  <span>Watch Manga Folder</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onOpenBrowse}
@@ -834,10 +854,41 @@ export function LibraryView({
                 <UserPlus className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />
                 <span>Import AniList</span>
               </button>
+              {onAddWatchFolder && (
+                <button
+                  type="button"
+                  disabled={isScanningWatch}
+                  onClick={() => {
+                    if (watchFolders.length > 0 && onScanWatchFolders) {
+                      onScanWatchFolders();
+                    } else {
+                      onAddWatchFolder();
+                    }
+                  }}
+                  title={
+                    watchFolders.length > 0
+                      ? `Scan ${watchFolders.length} watched manga ${watchFolders.length === 1 ? 'folder' : 'folders'} for new releases`
+                      : 'Pick a PC folder to automatically import new manga & chapters'
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#D4D4D8] bg-[#141417] hover:bg-[#1E1E22] border border-white/[0.09] rounded-md transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
+                >
+                  <FolderSync
+                    className={`w-3.5 h-3.5 text-[#E11D48] ${isScanningWatch ? 'animate-pulse' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {isScanningWatch
+                      ? 'Scanning…'
+                      : watchFolders.length > 0
+                        ? `Scan Watch (${watchFolders.length})`
+                        : 'Watch Folder'}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onOpenStorageExplorer}
-                title="Browse stored manga files, sizes, and desktop storage folder"
+                title="Browse stored manga files, watched folders, and storage location"
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#D4D4D8] bg-[#141417] hover:bg-[#1E1E22] border border-white/[0.09] rounded-md transition-colors cursor-pointer whitespace-nowrap"
               >
                 <HardDrive className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />

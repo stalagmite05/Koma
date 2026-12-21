@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('komaDesktop', {
   getAppVersion: () => ipcRenderer.invoke('koma:get-version'),
   getStoragePath: () => ipcRenderer.invoke('koma:get-storage-path'),
   openStorageFolder: () => ipcRenderer.invoke('koma:open-storage-folder'),
+  openFolderPath: (folderPath) => ipcRenderer.invoke('koma:open-folder-path', folderPath),
   checkForAppUpdates: () => ipcRenderer.invoke('koma:check-updates'),
   installAppUpdate: () => ipcRenderer.invoke('koma:install-update'),
   onAppUpdateStatus: (callback) => {
@@ -13,5 +14,16 @@ contextBridge.exposeInMainWorld('komaDesktop', {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on('koma:update-status', listener);
     return () => ipcRenderer.removeListener('koma:update-status', listener);
+  },
+  getWatchFolders: () => ipcRenderer.invoke('koma:get-watch-folders'),
+  addWatchFolder: () => ipcRenderer.invoke('koma:add-watch-folder'),
+  removeWatchFolder: (folderPath) => ipcRenderer.invoke('koma:remove-watch-folder', folderPath),
+  scanWatchFolders: () => ipcRenderer.invoke('koma:scan-watch-folders'),
+  readWatchFile: (filePath) => ipcRenderer.invoke('koma:read-watch-file', filePath),
+  onWatchFolderChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('koma:watch-folder-changed', listener);
+    return () => ipcRenderer.removeListener('koma:watch-folder-changed', listener);
   },
 });
