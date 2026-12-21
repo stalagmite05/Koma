@@ -25,7 +25,7 @@ import {
   openDesktopFolderPath,
   openDesktopStorageFolder,
 } from '../utils/desktopBridge';
-import { getStoredSeriesSizeMap } from '../utils/idbStore';
+import { getStoredSeriesSizeMap, loadChapterMedia } from '../utils/idbStore';
 import type { WatchFolderEntry } from '../utils/watchFolders';
 
 interface StorageExplorerModalProps {
@@ -61,54 +61,75 @@ function sanitizeFilename(name: string): string {
   return name.replace(/[<>:"/\\|?*]+/g, '_').trim() || 'chapter';
 }
 
-async function exportChapterFile(seriesTitle: string, chapter: Chapter): Promise<void> {
-  if (chapter.contentType === 'novel' && chapter.blocks) {
-    const lines: string[] = [chapter.name, ''];
-    for (const block of chapter.blocks) {
-      if (block.type === 'heading') {
-        lines.push(block.text, '');
-      } else if (block.type === 'paragraph' || block.type === 'blockquote') {
-        lines.push(block.runs.map((r) => r.text).join(''), '');
-      } else if (block.type === 'divider') {
-        lines.push('---', '');
+async function exportChapterFile(seriesId: string, seriesTitle: string, chapter: Chapter): Promise<void> {
+  let blocks = chapter.blocks;
+  let pages = chapter.pages;
+  let loadedUrls: string[] = [];
+
+  if (
+    pages.length === 0 &&
+    !(blocks && blocks.length > 0) &&
+    chapter.hasPersistedMedia
+  ) {
+    const media = await loadChapterMedia(seriesId, chapter.id);
+    if (media) {
+      pages = media.pages;
+      blocks = media.blocks;
+      loadedUrls = media.objectUrls;
+    }
+  }
+
+  try {
+    if (chapter.contentType === 'novel' && blocks) {
+      const lines: string[] = [chapter.name, ''];
+      for (const block of blocks) {
+        if (block.type === 'heading') {
+          lines.push(block.text, '');
+        } else if (block.type === 'paragraph' || block.type === 'blockquote') {
+          lines.push(block.runs.map((r) => r.text).join(''), '');
+        } else if (block.type === 'divider') {
+          lines.push('---', '');
+        }
+      }
+      const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${sanitizeFilename(seriesTitle)} - ${sanitizeFilename(chapter.name)}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return;
+    }
+
+    const zip = new JSZip();
+    for (let i = 0; i < pages.length; i++) {
+      const page = pages[i];
+      try {
+        const res = await fetch(page.url);
+        const blob = await res.blob();
+        const extMatch = (page.name || '').match(/\.([a-z0-9]+)$/i);
+        const mimeExt = blob.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+        const ext = extMatch ? extMatch[1] : mimeExt;
+        const filename = `${String(i + 1).padStart(4, '0')}.${ext}`;
+        zip.file(filename, blob);
+      } catch {
+        // Skip unreadable page
       }
     }
-    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
+    const out = await zip.generateAsync({ type: 'blob' });
+    const url = URL.createObjectURL(out);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${sanitizeFilename(seriesTitle)} - ${sanitizeFilename(chapter.name)}.txt`;
+    a.download = `${sanitizeFilename(seriesTitle)} - ${sanitizeFilename(chapter.name)}.cbz`;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    return;
+  } finally {
+    loadedUrls.forEach((u) => URL.revokeObjectURL(u));
   }
-
-  const zip = new JSZip();
-  for (let i = 0; i < chapter.pages.length; i++) {
-    const page = chapter.pages[i];
-    try {
-      const res = await fetch(page.url);
-      const blob = await res.blob();
-      const extMatch = (page.name || '').match(/\.([a-z0-9]+)$/i);
-      const mimeExt = blob.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
-      const ext = extMatch ? extMatch[1] : mimeExt;
-      const filename = `${String(i + 1).padStart(4, '0')}.${ext}`;
-      zip.file(filename, blob);
-    } catch {
-      // Skip unreadable page
-    }
-  }
-  const out = await zip.generateAsync({ type: 'blob' });
-  const url = URL.createObjectURL(out);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${sanitizeFilename(seriesTitle)} - ${sanitizeFilename(chapter.name)}.cbz`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function StorageExplorerModal({
@@ -552,7 +573,11 @@ export function StorageExplorerModal({
                                     {ch.sourceType.toUpperCase()} ·{' '}
                                     {isNovel
                                       ? `${(ch.wordCount ?? 0).toLocaleString()} words`
-                                      : `${ch.pages.length} ${ch.pages.length === 1 ? 'page' : 'pages'}`}
+                                      : ch.pages.length > 0
+                                      ? `${ch.pages.length} ${ch.pages.length === 1 ? 'page' : 'pages'}`
+                                      : ch.estimatedPages
+                                      ? `${ch.estimatedPages} ${ch.estimatedPages === 1 ? 'page' : 'pages'}`
+                                      : 'On disk'}
                                     {chBytes > 0 ? ` · ${formatBytes(chBytes)}` : ''}
                                   </p>
                                 </div>
@@ -569,23 +594,25 @@ export function StorageExplorerModal({
                                 >
                                   Read
                                 </button>
-                                <button
-                                  type="button"
-                                  disabled={isExporting}
-                                  onClick={async () => {
-                                    setExportingChapterKey(exportKey);
-                                    try {
-                                      await exportChapterFile(series.title, ch);
-                                    } finally {
-                                      setExportingChapterKey(null);
-                                    }
-                                  }}
-                                  title={isNovel ? 'Save chapter as .txt' : 'Save chapter as .cbz'}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.09] text-[#D4D4D8] cursor-pointer disabled:opacity-50"
-                                >
-                                  <Download className="w-3 h-3" aria-hidden="true" />
-                                  <span>{isExporting ? 'Saving…' : isNovel ? '.txt' : '.cbz'}</span>
-                                </button>
+                                {!ch.watchSource && (
+                                  <button
+                                    type="button"
+                                    disabled={isExporting}
+                                    onClick={async () => {
+                                      setExportingChapterKey(exportKey);
+                                      try {
+                                        await exportChapterFile(series.id, series.title, ch);
+                                      } finally {
+                                        setExportingChapterKey(null);
+                                      }
+                                    }}
+                                    title={isNovel ? 'Save chapter as .txt' : 'Save chapter as .cbz'}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.09] text-[#D4D4D8] cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Download className="w-3 h-3" aria-hidden="true" />
+                                    <span>{isExporting ? 'Saving…' : isNovel ? '.txt' : '.cbz'}</span>
+                                  </button>
+                                )}
                               </div>
                             </div>
                           );

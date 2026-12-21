@@ -7,12 +7,10 @@ import {
   EMPTY_READING_STATS,
   GlossaryEntry,
   Highlight,
-  HighlightColor,
   KeybindMap,
   ReaderSettings,
   ReadingProgress,
   ReadingStats,
-  ReadingStatus,
   SeriesMeta,
 } from '../types/reader';
 
@@ -56,24 +54,14 @@ export function saveProgressMap(map: ProgressMap): void {
 
 export function loadBookmarks(): Bookmark[] {
   const existing = safeRead<Bookmark[] | null>(BOOKMARKS_KEY, null);
-  if (existing !== null) return existing;
-
-  const seeded: Bookmark[] = [
-    {
-      id: 'seed-bm-1',
-      seriesId: 'rain-over-kanda',
-      seriesTitle: 'Rain over Kanda',
-      chapterId: 'rok-ch-01',
-      chapterName: 'Chapter 01 — Last Local',
-      pageIndex: 2,
-      pageRatio: 0.12,
-      label: 'Brick overpass downpour',
-      thumbnailUrl: '/src/assets/images/manga_ch1_page3_1797819686700.jpg',
-      createdAt: Date.now() - 1000 * 60 * 42,
-    },
-  ];
-  safeWrite(BOOKMARKS_KEY, seeded);
-  return seeded;
+  if (!Array.isArray(existing)) return [];
+  const cleaned = existing.filter(
+    (b) => b.id !== 'seed-bm-1' && !b.thumbnailUrl?.startsWith('blob:')
+  );
+  if (cleaned.length !== existing.length) {
+    safeWrite(BOOKMARKS_KEY, cleaned);
+  }
+  return cleaned;
 }
 
 export function saveBookmarks(bookmarks: Bookmark[]): void {
@@ -82,24 +70,12 @@ export function saveBookmarks(bookmarks: Bookmark[]): void {
 
 export function loadHighlights(): Highlight[] {
   const existing = safeRead<Highlight[] | null>(HIGHLIGHTS_KEY, null);
-  if (existing !== null) return existing;
-
-  const seeded: Highlight[] = [
-    {
-      id: 'seed-hl-1',
-      seriesId: 'glass-lanterns-at-dawn',
-      seriesTitle: 'Glass Lanterns at Dawn',
-      chapterId: 'gl-ch-01',
-      chapterName: 'Prologue — Glass Lanterns',
-      blockIndex: 4,
-      text: 'never read the departure slip beneath a lit lantern.',
-      note: 'Core courier rule—likely tied to the faded timetable.',
-      color: HighlightColor.Amber,
-      createdAt: Date.now() - 1000 * 60 * 28,
-    },
-  ];
-  safeWrite(HIGHLIGHTS_KEY, seeded);
-  return seeded;
+  if (!Array.isArray(existing)) return [];
+  const cleaned = existing.filter((h) => h.id !== 'seed-hl-1');
+  if (cleaned.length !== existing.length) {
+    safeWrite(HIGHLIGHTS_KEY, cleaned);
+  }
+  return cleaned;
 }
 
 export function saveHighlights(highlights: Highlight[]): void {
@@ -108,36 +84,14 @@ export function saveHighlights(highlights: Highlight[]): void {
 
 export function loadGlossary(): GlossaryEntry[] {
   const existing = safeRead<GlossaryEntry[] | null>(GLOSSARY_KEY, null);
-  if (existing !== null) return existing;
-
-  const seeded: GlossaryEntry[] = [
-    {
-      id: 'seed-gl-1',
-      seriesId: 'glass-lanterns-at-dawn',
-      term: 'Renji',
-      category: 'Character',
-      note: 'Dawn harbor courier carrying sealed hour-slips from the clock tower.',
-      createdAt: Date.now() - 1000 * 60 * 60,
-    },
-    {
-      id: 'seed-gl-2',
-      seriesId: 'glass-lanterns-at-dawn',
-      term: 'Mina',
-      category: 'Character',
-      note: 'Watchmaker’s granddaughter at the tea warehouse. Holds the iron key for Platform Seven.',
-      createdAt: Date.now() - 1000 * 60 * 50,
-    },
-    {
-      id: 'seed-gl-3',
-      seriesId: 'glass-lanterns-at-dawn',
-      term: 'Platform Seven',
-      category: 'Place',
-      note: 'Unlisted ferry landing hidden beneath the brick canal arch.',
-      createdAt: Date.now() - 1000 * 60 * 40,
-    },
-  ];
-  safeWrite(GLOSSARY_KEY, seeded);
-  return seeded;
+  if (!Array.isArray(existing)) return [];
+  const cleaned = existing.filter(
+    (g) => g.id !== 'seed-gl-1' && g.id !== 'seed-gl-2' && g.id !== 'seed-gl-3'
+  );
+  if (cleaned.length !== existing.length) {
+    safeWrite(GLOSSARY_KEY, cleaned);
+  }
+  return cleaned;
 }
 
 export function saveGlossary(entries: GlossaryEntry[]): void {
@@ -146,28 +100,15 @@ export function saveGlossary(entries: GlossaryEntry[]): void {
 
 export function loadSeriesMetaMap(): SeriesMetaMap {
   const existing = safeRead<SeriesMetaMap | null>(SERIES_META_KEY, null);
-  if (existing !== null) return existing;
-
-  const seeded: SeriesMetaMap = {
-    'rain-over-kanda': {
-      seriesId: 'rain-over-kanda',
-      status: ReadingStatus.Reading,
-      tags: ['Seinen', 'Noir'],
-      notes: 'Great rain ink linework in Chapter 01.',
-      favorite: true,
-      updatedAt: Date.now() - 1000 * 60 * 30,
-    },
-    'glass-lanterns-at-dawn': {
-      seriesId: 'glass-lanterns-at-dawn',
-      status: ReadingStatus.Reading,
-      tags: ['Mystery', 'Harbor'],
-      notes: 'Track every mention of the blue envelope and clock tower offsets.',
-      favorite: false,
-      updatedAt: Date.now() - 1000 * 60 * 20,
-    },
-  };
-  safeWrite(SERIES_META_KEY, seeded);
-  return seeded;
+  if (!existing || typeof existing !== 'object') return {};
+  if ('rain-over-kanda' in existing || 'glass-lanterns-at-dawn' in existing) {
+    const cleaned = { ...existing };
+    delete cleaned['rain-over-kanda'];
+    delete cleaned['glass-lanterns-at-dawn'];
+    safeWrite(SERIES_META_KEY, cleaned);
+    return cleaned;
+  }
+  return existing;
 }
 
 export function saveSeriesMetaMap(map: SeriesMetaMap): void {

@@ -5,6 +5,7 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { Chapter, ComicPage, Series } from '../types/reader';
 import {
   isImageFilename,
+  measureImageBlobDimensions,
   naturalCompare,
   nextUniqueId,
   stripExtension,
@@ -33,17 +34,65 @@ function mimeFromName(name: string): string {
   return 'image/jpeg';
 }
 
-function measureImageDimensions(url: string): Promise<{ width: number; height: number }> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () =>
-      resolve({
-        width: Math.max(1, img.naturalWidth || 900),
-        height: Math.max(1, img.naturalHeight || 1280),
-      });
-    img.onerror = () => resolve({ width: 900, height: 1280 });
-    img.src = url;
-  });
+export async function peekRarCoverAndMeta(
+  file: File
+): Promise<{ coverBlob?: Blob; comicInfo?: ParsedComicInfo }> {
+  const wasmBinary = await getUnrarWasm();
+  const data = await file.arrayBuffer();
+  const extractor = await createExtractorFromData({ wasmBinary, data });
+  const allHeaders = [...extractor.getFileList().fileHeaders].filter((h) => !h.flags.directory);
+
+  let comicInfo: ParsedComicInfo | undefined;
+  const xmlHeader = allHeaders.find((h) => isComicInfoFilename(h.name));
+  if (xmlHeader) {
+    const xmlExtracted = extractor.extract({ files: [xmlHeader.name] });
+    for (const item of xmlExtracted.files) {
+      if (item.extraction) {
+        const text = new TextDecoder('utf-8').decode(item.extraction);
+        comicInfo = parseComicInfoXml(text) ?? undefined;
+        break;
+      }
+    }
+  }
+
+  const imageHeaders = allHeaders
+    .filter((h) => isImageFilename(h.name))
+    .sort((a, b) => naturalCompare(a.name, b.name));
+  let coverBlob: Blob | undefined;
+  if (imageHeaders.length > 0) {
+    const first = imageHeaders[0];
+    const extracted = extractor.extract({ files: [first.name] });
+    for (const item of extracted.files) {
+      if (item.extraction) {
+        const copy = new Uint8Array(item.extraction);
+        coverBlob = new Blob([copy], { type: mimeFromName(first.name) });
+        break;
+      }
+    }
+  }
+  return { coverBlob, comicInfo };
+}
+
+export async function peekPdfCover(file: File): Promise<Blob | undefined> {
+  const data = new Uint8Array(await file.arrayBuffer());
+  const pdf = await pdfjsLib.getDocument({ data }).promise;
+  if (pdf.numPages < 1) return undefined;
+  const page = await pdf.getPage(1);
+  const baseViewport = page.getViewport({ scale: 1 });
+  const targetScale = Math.min(1.5, Math.max(0.75, 900 / Math.max(1, baseViewport.width)));
+  const viewport = page.getViewport({ scale: targetScale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(viewport.width);
+  canvas.height = Math.round(viewport.height);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return undefined;
+  await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob((b) => resolve(b), 'image/webp', 0.85)
+  );
+  canvas.width = 0;
+  canvas.height = 0;
+  return blob ?? undefined;
 }
 
 /**
@@ -117,7 +166,7 @@ export async function importCbrFiles(
       const blob = new Blob([copy], { type: mimeFromName(entry.name) });
       const url = URL.createObjectURL(blob);
       objectUrls.push(url);
-      const dims = await measureImageDimensions(url);
+      const dims = await measureImageBlobDimensions(blob, url);
       pages.push({
         id: nextUniqueId(`cbr-${cIdx}-${pIdx}`),
         name: entry.name.split(/[/\\]/).pop() || entry.name,

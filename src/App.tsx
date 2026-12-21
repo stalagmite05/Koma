@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AniListTrackerModal } from './components/AniListTrackerModal';
 import { AniListUserImportModal } from './components/AniListUserImportModal';
 import { BrowseView } from './components/BrowseView';
@@ -21,6 +21,7 @@ import { TopBar } from './components/TopBar';
 import {
   DesktopUpdateStatus,
   installDesktopUpdate,
+  isDesktopApp,
   subscribeDesktopUpdateStatus,
   subscribeWatchFolderChanged,
 } from './utils/desktopBridge';
@@ -41,6 +42,7 @@ import {
 import {
   ActiveView,
   Bookmark,
+  Chapter,
   DEFAULT_KEYBINDS,
   DEFAULT_READER_SETTINGS,
   DEFAULT_READING_GOALS,
@@ -56,6 +58,7 @@ import {
   ReadingStatus,
   Series,
   SeriesMeta,
+  WatchedChapterFileRef,
 } from './types/reader';
 import {
   AniListBrowseItem,
@@ -64,17 +67,28 @@ import {
   checkAniListUpdates,
   formatAniListFormat,
 } from './utils/anilist';
-import { importLocalFiles, naturalCompare } from './utils/cbzParser';
+import {
+  importLocalFiles,
+  naturalCompare,
+  nextUniqueId,
+  peekZipCoverAndMeta,
+} from './utils/cbzParser';
 import type { ParsedComicInfo } from './utils/comicInfo';
 import {
-  loadCustomCovers,
+  loadChapterMedia,
   loadPersistedLocalSeries,
+  migrateLegacySeriesMedia,
   persistCustomCover,
   persistLocalSeries,
   removePersistedLocalSeries,
 } from './utils/idbStore';
 import { importLightNovelFiles } from './utils/novelParser';
-import { importCbrFiles, importPdfFiles } from './utils/pdfCbrParser';
+import {
+  importCbrFiles,
+  importPdfFiles,
+  peekPdfCover,
+  peekRarCoverAndMeta,
+} from './utils/pdfCbrParser';
 import {
   ProgressMap,
   SeriesMetaMap,
@@ -249,6 +263,11 @@ export default function App() {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const localObjectUrlsRef = useRef<Map<string, string[]>>(new Map());
   const customCoverUrlsRef = useRef<Map<string, string>>(new Map());
+  const loadedWatchChaptersRef = useRef<
+    { seriesId: string; chapterId: string; urls: string[] }[]
+  >([]);
+  const hydratingChapterPromisesRef = useRef<Map<string, Promise<Chapter | null>>>(new Map());
+  const openChapterSeqRef = useRef(0);
   const seriesListRef = useRef<Series[]>(seriesList);
   const progressSaveTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -266,14 +285,14 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
-  // Hydrate persisted imported series and custom covers from IndexedDB on startup
+  // Hydrate lightweight series metadata and covers from IndexedDB in a single pass on startup
   useEffect(() => {
     let cancelled = false;
+    let migrationTimer: number | null = null;
+
     (async () => {
-      const [{ seriesList: savedLocal, urlMap }, customCovers] = await Promise.all([
-        loadPersistedLocalSeries(),
-        loadCustomCovers(),
-      ]);
+      const { seriesList: savedLocal, urlMap, customCovers, legacyMigrationIds } =
+        await loadPersistedLocalSeries();
       if (cancelled) {
         urlMap.forEach((urls) => urls.forEach((u) => URL.revokeObjectURL(u)));
         customCovers.forEach((u) => URL.revokeObjectURL(u));
@@ -322,10 +341,21 @@ export default function App() {
         }
       }
       setIsLocalHydrated(true);
+
+      if (legacyMigrationIds.length > 0) {
+        migrationTimer = window.setTimeout(() => {
+          if (!cancelled) {
+            void migrateLegacySeriesMedia(legacyMigrationIds);
+          }
+        }, 1200);
+      }
     })();
 
     return () => {
       cancelled = true;
+      if (migrationTimer !== null) {
+        window.clearTimeout(migrationTimer);
+      }
     };
   }, []);
 
@@ -343,9 +373,11 @@ export default function App() {
   useEffect(() => {
     const urlMap = localObjectUrlsRef.current;
     const coverMap = customCoverUrlsRef.current;
+    const watchChapters = loadedWatchChaptersRef.current;
     return () => {
       urlMap.forEach((urls) => urls.forEach((u) => URL.revokeObjectURL(u)));
       coverMap.forEach((u) => URL.revokeObjectURL(u));
+      watchChapters.forEach((entry) => entry.urls.forEach((u) => URL.revokeObjectURL(u)));
       if (progressSaveTimerRef.current) window.clearTimeout(progressSaveTimerRef.current);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
@@ -459,19 +491,281 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [activeView, readerTarget.seriesId, readerTarget.chapterId, seriesList]);
 
-  const orderedSeriesList = seriesList.map((s) =>
-    applySeriesMeta(s, seriesMetaMap[s.id])
+  const orderedSeriesList = useMemo(
+    () => seriesList.map((s) => applySeriesMeta(s, seriesMetaMap[s.id])),
+    [seriesList, seriesMetaMap]
   );
-  const allCollections = Array.from(
-    new Set(
-      Object.values(seriesMetaMap).flatMap((m) => m.collections ?? [])
-    )
-  ).sort();
+  const allCollections = useMemo(() => {
+    const activeIds = new Set(seriesList.map((s) => s.id));
+    return Array.from(
+      new Set(
+        Object.entries(seriesMetaMap)
+          .filter(([id]) => activeIds.has(id))
+          .flatMap(([, m]) => m.collections ?? [])
+      )
+    ).sort();
+  }, [seriesList, seriesMetaMap]);
+
+  const parseFilesToResult = useCallback(async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    const hasNovelFile = list.some((f) => /\.(epub|txt|md|markdown)$/i.test(f.name));
+    const hasPdfFile = list.some((f) => /\.pdf$/i.test(f.name));
+
+    if (hasNovelFile) {
+      setImportStatus('Parsing light novel…');
+      return await importLightNovelFiles(list, (msg) => setImportStatus(msg));
+    }
+    if (hasPdfFile) {
+      setImportStatus('Rendering PDF pages…');
+      return await importPdfFiles(
+        list.filter((f) => /\.pdf$/i.test(f.name)),
+        (msg) => setImportStatus(msg)
+      );
+    }
+
+    // Sniff magic bytes for comic archives so .rar files and misnamed RAR/ZIP archives extract cleanly
+    const rarArchiveFiles: File[] = [];
+    const zipOrOtherFiles: File[] = [];
+    for (const f of list) {
+      if (/\.(cbz|zip|cbr|rar)$/i.test(f.name)) {
+        try {
+          const head = new Uint8Array(await f.slice(0, 4).arrayBuffer());
+          const isRarSig =
+            head.length >= 4 &&
+            head[0] === 0x52 &&
+            head[1] === 0x61 &&
+            head[2] === 0x72 &&
+            head[3] === 0x21;
+          const isZipSig = head.length >= 2 && head[0] === 0x50 && head[1] === 0x4b;
+          if (isRarSig || (!isZipSig && /\.(cbr|rar)$/i.test(f.name))) {
+            rarArchiveFiles.push(f);
+            continue;
+          }
+        } catch {
+          if (/\.(cbr|rar)$/i.test(f.name)) {
+            rarArchiveFiles.push(f);
+            continue;
+          }
+        }
+      }
+      zipOrOtherFiles.push(f);
+    }
+
+    const hasNonRarZip = zipOrOtherFiles.some((f) => /\.(cbz|zip|cbr|rar)$/i.test(f.name));
+    if (rarArchiveFiles.length > 0 && !hasNonRarZip) {
+      setImportStatus('Extracting RAR archive…');
+      return await importCbrFiles(rarArchiveFiles, (msg) => setImportStatus(msg));
+    }
+    setImportStatus('Scanning archives…');
+    return await importLocalFiles(list, (msg) => setImportStatus(msg));
+  }, []);
+
+  const hydrateWatchedChapter = useCallback(
+    async (seriesId: string, chapterId: string): Promise<Chapter | null> => {
+      const series = seriesListRef.current.find((s) => s.id === seriesId);
+      const chapter = series?.chapters.find((c) => c.id === chapterId);
+      if (!series || !chapter) return null;
+
+      const isAlreadyHydrated =
+        chapter.pages.length > 0 || (chapter.blocks && chapter.blocks.length > 0);
+      if (isAlreadyHydrated) {
+        // Touch LRU entry if this is a cached watch chapter
+        const existingIdx = loadedWatchChaptersRef.current.findIndex(
+          (e) => e.seriesId === seriesId && e.chapterId === chapterId
+        );
+        if (existingIdx >= 0) {
+          const [entry] = loadedWatchChaptersRef.current.splice(existingIdx, 1);
+          loadedWatchChaptersRef.current.push(entry);
+        }
+        return chapter;
+      }
+
+      if (
+        (!chapter.watchSource || chapter.watchSource.files.length === 0) &&
+        !chapter.hasPersistedMedia
+      ) {
+        return chapter;
+      }
+
+      const lockKey = `${seriesId}::${chapterId}`;
+      const pending = hydratingChapterPromisesRef.current.get(lockKey);
+      if (pending) return pending;
+
+      const loadPromise = (async (): Promise<Chapter | null> => {
+        try {
+          setIsImporting(true);
+          setImportStatus(`Loading ${chapter.name}…`);
+
+          let hydratedChapter: Chapter;
+          let objectUrls: string[] = [];
+          let extractedDirection: Series['defaultDirection'];
+
+          if (chapter.watchSource && chapter.watchSource.files.length > 0) {
+            const files = chapter.watchSource.files;
+            const fileObjs: File[] = [];
+            const CHUNK = 6;
+            for (let i = 0; i < files.length; i += CHUNK) {
+              const slice = files.slice(i, i + CHUNK);
+              const loaded = await Promise.all(slice.map((item) => loadWatchedFileAsFile(item)));
+              fileObjs.push(...loaded);
+              if (i + CHUNK < files.length) {
+                await new Promise((resolve) => window.setTimeout(resolve, 10));
+              }
+            }
+
+            const res = await parseFilesToResult(fileObjs);
+            const extractedComicInfo =
+              'comicInfo' in res
+                ? (res as { comicInfo?: ParsedComicInfo }).comicInfo
+                : undefined;
+            extractedDirection = extractedComicInfo?.defaultDirection;
+            const extractedNovel = res.series.chapters.find((c) => c.contentType === 'novel');
+            const combinedPages = res.series.chapters.flatMap((c) => c.pages);
+            objectUrls = res.objectUrls;
+
+            hydratedChapter = extractedNovel
+              ? {
+                  ...chapter,
+                  contentType: 'novel',
+                  blocks: extractedNovel.blocks,
+                  footnotes: extractedNovel.footnotes,
+                  wordCount: extractedNovel.wordCount,
+                  illustrationCount: extractedNovel.illustrationCount,
+                  pages: [],
+                }
+              : {
+                  ...chapter,
+                  pages: combinedPages,
+                  estimatedPages:
+                    combinedPages.length > 0 ? combinedPages.length : chapter.estimatedPages,
+                };
+          } else {
+            const media = await loadChapterMedia(seriesId, chapterId);
+            if (!media || (media.pages.length === 0 && !(media.blocks && media.blocks.length > 0))) {
+              showToast(`Could not load "${chapter.name}" from saved storage.`);
+              return null;
+            }
+            objectUrls = media.objectUrls;
+            hydratedChapter = {
+              ...chapter,
+              pages: media.pages,
+              blocks: media.blocks,
+              estimatedPages:
+                media.pages.length > 0 ? media.pages.length : chapter.estimatedPages,
+              hasPersistedMedia: true,
+            };
+          }
+
+          // Maintain a small LRU cache of at most 3 hydrated lazy chapters in RAM
+          const evictedTargets: { seriesId: string; chapterId: string }[] = [];
+          loadedWatchChaptersRef.current = loadedWatchChaptersRef.current.filter(
+            (e) => !(e.seriesId === seriesId && e.chapterId === chapterId)
+          );
+          loadedWatchChaptersRef.current.push({
+            seriesId,
+            chapterId,
+            urls: objectUrls,
+          });
+          while (loadedWatchChaptersRef.current.length > 3) {
+            const oldest = loadedWatchChaptersRef.current.shift();
+            if (oldest) {
+              oldest.urls.forEach((u) => URL.revokeObjectURL(u));
+              evictedTargets.push({
+                seriesId: oldest.seriesId,
+                chapterId: oldest.chapterId,
+              });
+            }
+          }
+
+          const evictedSet = new Set(
+            evictedTargets.map((t) => `${t.seriesId}::${t.chapterId}`)
+          );
+          const applyChapterUpdates = (list: Series[]): Series[] =>
+            list.map((s) => {
+              const touchesTarget = s.id === seriesId;
+              const touchesEvicted = evictedTargets.some((t) => t.seriesId === s.id);
+              if (!touchesTarget && !touchesEvicted) return s;
+              const nextDirection =
+                touchesTarget && !s.defaultDirection && extractedDirection
+                  ? extractedDirection
+                  : s.defaultDirection;
+              return {
+                ...s,
+                defaultDirection: nextDirection,
+                chapters: s.chapters.map((c) => {
+                  if (s.id === seriesId && c.id === chapterId) return hydratedChapter;
+                  if (evictedSet.has(`${s.id}::${c.id}`) && (c.watchSource || c.hasPersistedMedia)) {
+                    return {
+                      ...c,
+                      pages: [],
+                      blocks: undefined,
+                      estimatedPages:
+                        c.pages.length > 0 ? c.pages.length : c.estimatedPages,
+                    };
+                  }
+                  return c;
+                }),
+              };
+            });
+
+          seriesListRef.current = applyChapterUpdates(seriesListRef.current);
+          setSeriesList(applyChapterUpdates);
+          return hydratedChapter;
+        } catch (err) {
+          showToast(
+            err instanceof Error
+              ? err.message
+              : `Could not open "${chapter.name}" from disk.`
+          );
+          return null;
+        } finally {
+          hydratingChapterPromisesRef.current.delete(lockKey);
+          if (hydratingChapterPromisesRef.current.size === 0 && !watchScanInFlightRef.current) {
+            setIsImporting(false);
+            setImportStatus('');
+          }
+        }
+      })();
+
+      hydratingChapterPromisesRef.current.set(lockKey, loadPromise);
+      return loadPromise;
+    },
+    [parseFilesToResult, showToast]
+  );
 
   const handleOpenChapter = useCallback(
-    (seriesId: string, chapterId: string, pageIndex = 0, pageRatio = 0) => {
-      const series = seriesList.find((s) => s.id === seriesId);
+    async (seriesId: string, chapterId: string, pageIndex = 0, pageRatio = 0) => {
+      const seq = ++openChapterSeqRef.current;
+      const initialSeries = seriesListRef.current.find((s) => s.id === seriesId);
+      const initialChapter = initialSeries?.chapters.find((c) => c.id === chapterId);
+
+      if (
+        (initialChapter?.watchSource || initialChapter?.hasPersistedMedia) &&
+        initialChapter.pages.length === 0 &&
+        (!initialChapter.blocks || initialChapter.blocks.length === 0)
+      ) {
+        const hydrated = await hydrateWatchedChapter(seriesId, chapterId);
+        if (seq !== openChapterSeqRef.current) return;
+        if (
+          !hydrated ||
+          (hydrated.pages.length === 0 && (!hydrated.blocks || hydrated.blocks.length === 0))
+        ) {
+          return;
+        }
+      }
+
+      if (seq !== openChapterSeqRef.current) return;
+      const series = seriesListRef.current.find((s) => s.id === seriesId);
       const chapter = series?.chapters.find((c) => c.id === chapterId);
+      const resolvedPageIndex =
+        pageIndex < 0
+          ? Math.max(
+              0,
+              chapter?.contentType === 'novel'
+                ? (chapter.blocks?.length ?? 1) - 1
+                : (chapter?.pages.length ?? 1) - 1
+            )
+          : pageIndex;
 
       // Apply ComicInfo.xml default reading direction (e.g., Manga RTL) when present
       if (series?.defaultDirection) {
@@ -481,7 +775,7 @@ export default function App() {
       setReaderTarget((prev) => ({
         seriesId,
         chapterId,
-        pageIndex,
+        pageIndex: resolvedPageIndex,
         pageRatio,
         jumpNonce: prev.jumpNonce + 1,
       }));
@@ -496,7 +790,7 @@ export default function App() {
               seriesId,
               chapterId,
               chapterName: chapter.name,
-              pageIndex,
+              pageIndex: resolvedPageIndex,
               pageRatio,
               completedChapterIds: existing?.completedChapterIds ?? [],
               updatedAt: Date.now(),
@@ -507,7 +801,7 @@ export default function App() {
         });
       }
     },
-    [seriesList]
+    [hydrateWatchedChapter]
   );
 
   const handleProgressChange = useCallback(
@@ -959,12 +1253,14 @@ export default function App() {
       excerpt?: string,
       isNovel?: boolean
     ) => {
-      const series = seriesList.find((s) => s.id === readerTarget.seriesId);
+      const series = seriesListRef.current.find((s) => s.id === readerTarget.seriesId);
       const chapter = series?.chapters.find((c) => c.id === readerTarget.chapterId);
       if (!series || !chapter) return;
 
+      const bookmarkId = `bm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const isBlobThumb = Boolean(thumbnailUrl?.startsWith('blob:'));
       const bm: Bookmark = {
-        id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: bookmarkId,
         seriesId: series.id,
         seriesTitle: series.title,
         chapterId: chapter.id,
@@ -972,19 +1268,53 @@ export default function App() {
         pageIndex,
         pageRatio,
         label,
-        thumbnailUrl,
+        thumbnailUrl: isBlobThumb ? undefined : thumbnailUrl,
         excerpt,
         isNovel,
         createdAt: Date.now(),
       };
       setBookmarks((prev) => [bm, ...prev]);
+
+      // Convert ephemeral blob: page URL into a small persistent thumbnail data URL
+      if (isBlobThumb && thumbnailUrl) {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const maxW = 120;
+            const scale = img.naturalWidth > 0 ? Math.min(1, maxW / img.naturalWidth) : 1;
+            const w = Math.max(1, Math.round(img.naturalWidth * scale));
+            const h = Math.max(1, Math.round(img.naturalHeight * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+            ctx.drawImage(img, 0, 0, w, h);
+            let dataUrl = canvas.toDataURL('image/webp', 0.72);
+            if (!dataUrl.startsWith('data:image/webp')) {
+              dataUrl = canvas.toDataURL('image/jpeg', 0.75);
+            }
+            if (dataUrl.startsWith('data:image/')) {
+              setBookmarks((prev) =>
+                prev.map((item) =>
+                  item.id === bookmarkId ? { ...item, thumbnailUrl: dataUrl } : item
+                )
+              );
+            }
+          } catch {
+            // Skip thumbnail capture if canvas encoding fails
+          }
+        };
+        img.src = thumbnailUrl;
+      }
+
       showToast(
         isNovel
           ? `Bookmarked ¶${pageIndex + 1} (${Math.round(pageRatio * 100)}%)`
           : `Bookmarked page ${pageIndex + 1} (${Math.round(pageRatio * 100)}%)`
       );
     },
-    [seriesList, readerTarget, showToast]
+    [readerTarget, showToast]
   );
 
   const handleDeleteBookmark = useCallback(
@@ -997,20 +1327,20 @@ export default function App() {
 
   const handleJumpBookmark = useCallback(
     (bm: Bookmark) => {
-      const series = seriesList.find((s) => s.id === bm.seriesId);
+      const series = seriesListRef.current.find((s) => s.id === bm.seriesId);
       const chapter = series?.chapters.find((c) => c.id === bm.chapterId);
       if (!series || !chapter) {
         showToast('That series is not currently on your shelf.');
         return;
       }
-      handleOpenChapter(bm.seriesId, bm.chapterId, bm.pageIndex, bm.pageRatio);
+      void handleOpenChapter(bm.seriesId, bm.chapterId, bm.pageIndex, bm.pageRatio);
     },
-    [seriesList, handleOpenChapter, showToast]
+    [handleOpenChapter, showToast]
   );
 
   const handleAddHighlight = useCallback(
     (blockIndex: number, text: string, note: string, color: HighlightColor) => {
-      const series = seriesList.find((s) => s.id === readerTarget.seriesId);
+      const series = seriesListRef.current.find((s) => s.id === readerTarget.seriesId);
       const chapter = series?.chapters.find((c) => c.id === readerTarget.chapterId);
       if (!series || !chapter) return;
       const hl: Highlight = {
@@ -1028,7 +1358,7 @@ export default function App() {
       setHighlights((prev) => [hl, ...prev]);
       showToast('Highlight saved');
     },
-    [seriesList, readerTarget, showToast]
+    [readerTarget, showToast]
   );
 
   const handleDeleteHighlight = useCallback(
@@ -1041,15 +1371,15 @@ export default function App() {
 
   const handleJumpHighlight = useCallback(
     (hl: Highlight) => {
-      const series = seriesList.find((s) => s.id === hl.seriesId);
+      const series = seriesListRef.current.find((s) => s.id === hl.seriesId);
       const chapter = series?.chapters.find((c) => c.id === hl.chapterId);
       if (!series || !chapter) {
         showToast('That book is not currently on your shelf.');
         return;
       }
-      handleOpenChapter(hl.seriesId, hl.chapterId, hl.blockIndex, 0);
+      void handleOpenChapter(hl.seriesId, hl.chapterId, hl.blockIndex, 0);
     },
-    [seriesList, handleOpenChapter, showToast]
+    [handleOpenChapter, showToast]
   );
 
   const handleAddGlossaryEntry = useCallback(
@@ -1246,60 +1576,6 @@ export default function App() {
     [showToast]
   );
 
-  const parseFilesToResult = useCallback(async (files: FileList | File[]) => {
-    const list = Array.from(files);
-    const hasNovelFile = list.some((f) => /\.(epub|txt|md|markdown)$/i.test(f.name));
-    const hasPdfFile = list.some((f) => /\.pdf$/i.test(f.name));
-
-    if (hasNovelFile) {
-      setImportStatus('Parsing light novel…');
-      return await importLightNovelFiles(list, (msg) => setImportStatus(msg));
-    }
-    if (hasPdfFile) {
-      setImportStatus('Rendering PDF pages…');
-      return await importPdfFiles(
-        list.filter((f) => /\.pdf$/i.test(f.name)),
-        (msg) => setImportStatus(msg)
-      );
-    }
-
-    // Sniff magic bytes for comic archives so .rar files and misnamed RAR/ZIP archives extract cleanly
-    const rarArchiveFiles: File[] = [];
-    const zipOrOtherFiles: File[] = [];
-    for (const f of list) {
-      if (/\.(cbz|zip|cbr|rar)$/i.test(f.name)) {
-        try {
-          const head = new Uint8Array(await f.slice(0, 4).arrayBuffer());
-          const isRarSig =
-            head.length >= 4 &&
-            head[0] === 0x52 &&
-            head[1] === 0x61 &&
-            head[2] === 0x72 &&
-            head[3] === 0x21;
-          const isZipSig = head.length >= 2 && head[0] === 0x50 && head[1] === 0x4b;
-          if (isRarSig || (!isZipSig && /\.(cbr|rar)$/i.test(f.name))) {
-            rarArchiveFiles.push(f);
-            continue;
-          }
-        } catch {
-          if (/\.(cbr|rar)$/i.test(f.name)) {
-            rarArchiveFiles.push(f);
-            continue;
-          }
-        }
-      }
-      zipOrOtherFiles.push(f);
-    }
-
-    const hasNonRarZip = zipOrOtherFiles.some((f) => /\.(cbz|zip|cbr|rar)$/i.test(f.name));
-    if (rarArchiveFiles.length > 0 && !hasNonRarZip) {
-      setImportStatus('Extracting RAR archive…');
-      return await importCbrFiles(rarArchiveFiles, (msg) => setImportStatus(msg));
-    }
-    setImportStatus('Scanning archives…');
-    return await importLocalFiles(list, (msg) => setImportStatus(msg));
-  }, []);
-
   const processImportedFiles = useCallback(
     async (files: FileList | File[]) => {
       const list = Array.from(files);
@@ -1365,8 +1641,12 @@ export default function App() {
   const parseWatchedSeriesGroup = useCallback(
     async (
       items: WatchedFileItem[],
-      onBatchProgress?: (completed: number, total: number) => void
+      onBatchProgress?: (completed: number, total: number) => void,
+      options?: { lazyDesktopComics?: boolean; needCoverPeek?: boolean; fallbackTitle?: string }
     ) => {
+      const lazyDesktopComics = options?.lazyDesktopComics ?? isDesktopApp();
+      const needCoverPeek = options?.needCoverPeek ?? true;
+
       const coverItems = items.filter((i) => i.isImage && i.isCoverImage);
       const epubItems = items.filter((i) => /\.epub$/i.test(i.name));
       const textItems = items.filter((i) => /\.(txt|md|markdown)$/i.test(i.name));
@@ -1375,12 +1655,18 @@ export default function App() {
       const cbzItems = items.filter((i) => /\.(cbz|zip)$/i.test(i.name));
       const chapterImageItems = items.filter((i) => i.isImage && !i.isCoverImage);
 
-      const batches: { items: WatchedFileItem[]; stampNestedName?: boolean }[] = [];
-      if (epubItems.length > 0) batches.push({ items: epubItems });
+      const novelBatches: { items: WatchedFileItem[] }[] = [];
+      const comicBatches: {
+        items: WatchedFileItem[];
+        stampNestedName?: boolean;
+        sourceType: 'cbz' | 'cbr' | 'pdf' | 'folder';
+      }[] = [];
+
+      if (epubItems.length > 0) novelBatches.push({ items: epubItems });
       if (textItems.length > 0) {
         const hasComicContent =
           pdfItems.length > 0 || cbrItems.length > 0 || cbzItems.length > 0;
-        batches.push({
+        novelBatches.push({
           items:
             !hasComicContent && chapterImageItems.length > 0
               ? [...textItems, ...chapterImageItems]
@@ -1388,10 +1674,25 @@ export default function App() {
         });
       }
 
-      for (const item of [...pdfItems, ...cbrItems, ...cbzItems]) {
-        batches.push({
+      for (const item of pdfItems) {
+        comicBatches.push({
           items: [item],
           stampNestedName: item.relativePath.split('/').length >= 3,
+          sourceType: 'pdf',
+        });
+      }
+      for (const item of cbrItems) {
+        comicBatches.push({
+          items: [item],
+          stampNestedName: item.relativePath.split('/').length >= 3,
+          sourceType: 'cbr',
+        });
+      }
+      for (const item of cbzItems) {
+        comicBatches.push({
+          items: [item],
+          stampNestedName: item.relativePath.split('/').length >= 3,
+          sourceType: 'cbz',
         });
       }
 
@@ -1408,7 +1709,8 @@ export default function App() {
           groupedImgs.set(gKey, bucket);
         }
         for (const bucket of groupedImgs.values()) {
-          batches.push({ items: bucket });
+          bucket.sort((a, b) => naturalCompare(a.relativePath, b.relativePath));
+          comicBatches.push({ items: bucket, sourceType: 'folder' });
         }
       }
 
@@ -1418,13 +1720,16 @@ export default function App() {
       let comicInfo: ParsedComicInfo | undefined;
       const importedFingerprints: string[] = [];
 
+      const totalSteps =
+        novelBatches.length + (lazyDesktopComics ? (comicBatches.length > 0 ? 1 : 0) : comicBatches.length);
+      let completedSteps = 0;
       const FILE_LOAD_CHUNK_SIZE = 6;
 
-      for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
-        const batch = batches[batchIdx];
-        onBatchProgress?.(batchIdx + 1, batches.length);
+      // 1. Parse light novels (EPUB / TXT / MD) directly — small & split into chapters internally
+      for (const batch of novelBatches) {
+        completedSteps += 1;
+        onBatchProgress?.(completedSteps, Math.max(1, totalSteps));
         try {
-          // Load files in small chunks so large image folders don't spike renderer RAM
           const fileObjs: File[] = [];
           for (let i = 0; i < batch.items.length; i += FILE_LOAD_CHUNK_SIZE) {
             const slice = batch.items.slice(i, i + FILE_LOAD_CHUNK_SIZE);
@@ -1434,17 +1739,12 @@ export default function App() {
               await new Promise((resolve) => window.setTimeout(resolve, 12));
             }
           }
-
           const res = await parseFilesToResult(fileObjs);
           if (!baseSeries) baseSeries = res.series;
           if (!comicInfo && 'comicInfo' in res) {
             comicInfo = (res as { comicInfo?: ParsedComicInfo }).comicInfo;
           }
-          const parsedChapters =
-            batch.stampNestedName && batch.items.length === 1 && res.series.chapters.length === 1
-              ? [{ ...res.series.chapters[0], name: batch.items[0].chapterName }]
-              : res.series.chapters;
-          combinedChapters.push(...parsedChapters);
+          combinedChapters.push(...res.series.chapters);
           combinedUrls.push(...res.objectUrls);
           for (const item of batch.items) {
             importedFingerprints.push(buildWatchFingerprint(item));
@@ -1452,10 +1752,101 @@ export default function App() {
         } catch {
           // Leave failed/incomplete files unmarked so they retry on next scan
         }
+      }
 
-        // Pace chapter extraction so UI stays responsive and memory can be reclaimed
-        if (batchIdx + 1 < batches.length) {
-          await new Promise((resolve) => window.setTimeout(resolve, 25));
+      // 2. Desktop watch folders: index comic chapters lazily on disk without unpacking full archives
+      if (lazyDesktopComics && comicBatches.length > 0) {
+        comicBatches.sort((a, b) =>
+          naturalCompare(a.items[0]?.chapterName || '', b.items[0]?.chapterName || '')
+        );
+        for (const batch of comicBatches) {
+          const firstItem = batch.items[0];
+          const totalBytes = batch.items.reduce((sum, f) => sum + (f.size || 0), 0);
+          const mb = totalBytes / (1024 * 1024);
+          const sizeLabel =
+            mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(totalBytes / 1024))} KB`;
+          const subtitle =
+            batch.sourceType === 'pdf'
+              ? `PDF Document · ${sizeLabel}`
+              : batch.sourceType === 'cbr'
+              ? `CBR Archive · ${sizeLabel}`
+              : batch.sourceType === 'cbz'
+              ? `CBZ Archive · ${sizeLabel}`
+              : `${batch.items.length} ${batch.items.length === 1 ? 'page' : 'pages'}`;
+
+          const watchRefs: WatchedChapterFileRef[] = batch.items.map((item) => ({
+            rootDir: item.rootDir,
+            fullPath: item.fullPath,
+            relativePath: item.relativePath,
+            name: item.name,
+            size: item.size,
+            mtimeMs: item.mtimeMs,
+            seriesKey: item.seriesKey,
+            seriesTitle: item.seriesTitle,
+            isImage: item.isImage,
+            isCoverImage: item.isCoverImage,
+            chapterGroupKey: item.chapterGroupKey,
+            chapterName: item.chapterName,
+          }));
+
+          combinedChapters.push({
+            id: nextUniqueId('watch-ch'),
+            name: firstItem.chapterName,
+            subtitle,
+            contentType: 'images',
+            pages: [],
+            sourceType: batch.sourceType,
+            estimatedPages: batch.sourceType === 'folder' ? batch.items.length : undefined,
+            watchSource: {
+              files: watchRefs,
+              stampNestedName: batch.stampNestedName,
+            },
+          });
+
+          for (const item of batch.items) {
+            importedFingerprints.push(buildWatchFingerprint(item));
+          }
+        }
+        completedSteps += 1;
+        onBatchProgress?.(completedSteps, Math.max(1, totalSteps));
+      } else {
+        // Browser FileSystem handles or explicit eager parse: unpack in paced batches
+        for (let batchIdx = 0; batchIdx < comicBatches.length; batchIdx++) {
+          const batch = comicBatches[batchIdx];
+          completedSteps += 1;
+          onBatchProgress?.(completedSteps, Math.max(1, totalSteps));
+          try {
+            const fileObjs: File[] = [];
+            for (let i = 0; i < batch.items.length; i += FILE_LOAD_CHUNK_SIZE) {
+              const slice = batch.items.slice(i, i + FILE_LOAD_CHUNK_SIZE);
+              const loaded = await Promise.all(slice.map((item) => loadWatchedFileAsFile(item)));
+              fileObjs.push(...loaded);
+              if (i + FILE_LOAD_CHUNK_SIZE < batch.items.length) {
+                await new Promise((resolve) => window.setTimeout(resolve, 12));
+              }
+            }
+
+            const res = await parseFilesToResult(fileObjs);
+            if (!baseSeries) baseSeries = res.series;
+            if (!comicInfo && 'comicInfo' in res) {
+              comicInfo = (res as { comicInfo?: ParsedComicInfo }).comicInfo;
+            }
+            const parsedChapters =
+              batch.stampNestedName && batch.items.length === 1 && res.series.chapters.length === 1
+                ? [{ ...res.series.chapters[0], name: batch.items[0].chapterName }]
+                : res.series.chapters;
+            combinedChapters.push(...parsedChapters);
+            combinedUrls.push(...res.objectUrls);
+            for (const item of batch.items) {
+              importedFingerprints.push(buildWatchFingerprint(item));
+            }
+          } catch {
+            // Leave failed/incomplete files unmarked so they retry on next scan
+          }
+
+          if (batchIdx + 1 < comicBatches.length) {
+            await new Promise((resolve) => window.setTimeout(resolve, 25));
+          }
         }
       }
 
@@ -1473,6 +1864,99 @@ export default function App() {
         } catch {
           // Ignore unreadable cover file
         }
+      } else if (lazyDesktopComics && needCoverPeek && comicBatches.length > 0) {
+        // Peek ONLY the first chapter's first page + ComicInfo.xml for the shelf cover
+        const firstBatch = comicBatches[0];
+        try {
+          let peekedBlob: Blob | undefined;
+          if (firstBatch.sourceType === 'folder') {
+            peekedBlob = await loadWatchedFileAsFile(firstBatch.items[0]);
+          } else {
+            const archiveFile = await loadWatchedFileAsFile(firstBatch.items[0]);
+            if (firstBatch.sourceType === 'pdf') {
+              peekedBlob = await peekPdfCover(archiveFile);
+            } else {
+              // Sniff ZIP vs RAR magic bytes in case a .cbr is actually ZIP or vice versa
+              const head = new Uint8Array(await archiveFile.slice(0, 4).arrayBuffer());
+              const isRarSig =
+                head.length >= 4 &&
+                head[0] === 0x52 &&
+                head[1] === 0x61 &&
+                head[2] === 0x72 &&
+                head[3] === 0x21;
+              const isZipSig = head.length >= 2 && head[0] === 0x50 && head[1] === 0x4b;
+              if (isRarSig || (!isZipSig && firstBatch.sourceType === 'cbr')) {
+                const peek = await peekRarCoverAndMeta(archiveFile);
+                peekedBlob = peek.coverBlob;
+                if (!comicInfo && peek.comicInfo) comicInfo = peek.comicInfo;
+              } else {
+                const peek = await peekZipCoverAndMeta(archiveFile);
+                peekedBlob = peek.coverBlob;
+                if (!comicInfo && peek.comicInfo) comicInfo = peek.comicInfo;
+              }
+            }
+          }
+          if (peekedBlob) {
+            coverFile =
+              peekedBlob instanceof File
+                ? peekedBlob
+                : new File([peekedBlob], 'cover.webp', {
+                    type: peekedBlob.type || 'image/jpeg',
+                  });
+            customCoverUrl = URL.createObjectURL(coverFile);
+          }
+        } catch {
+          // Cover peek is best-effort; fallback below keeps series usable
+        }
+      }
+
+      if (!baseSeries && combinedChapters.length > 0) {
+        const primaryType = comicBatches[0]?.sourceType;
+        const formatLabel =
+          primaryType === 'pdf'
+            ? 'PDF Document'
+            : primaryType === 'cbr'
+            ? 'CBR Archive'
+            : primaryType === 'cbz'
+            ? 'CBZ Archive'
+            : 'Local Folder';
+        const fallbackTitle =
+          comicInfo?.series ||
+          comicInfo?.title ||
+          options?.fallbackTitle ||
+          items[0]?.seriesTitle ||
+          'Local Manga';
+
+        let resolvedCoverUrl = customCoverUrl || '';
+        if (!resolvedCoverUrl) {
+          const initials = fallbackTitle
+            .split(/\s+/)
+            .slice(0, 2)
+            .map((w) => w[0]?.toUpperCase() ?? '')
+            .join('') || 'K';
+          const safeTitle = fallbackTitle.replace(/[<>&"']/g, '');
+          const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 420"><rect width="300" height="420" fill="#18181B"/><text x="150" y="195" text-anchor="middle" fill="#E11D48" font-family="sans-serif" font-size="64" font-weight="700">${initials}</text><text x="150" y="255" text-anchor="middle" fill="#A1A1AA" font-family="sans-serif" font-size="16">${safeTitle.slice(0, 26)}</text></svg>`;
+          resolvedCoverUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+        }
+
+        baseSeries = {
+          id: nextUniqueId(`watch-${fallbackTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`),
+          mediaType: 'comic',
+          title: fallbackTitle,
+          author: comicInfo?.author || 'Local Library',
+          formatLabel,
+          coverUrl: resolvedCoverUrl,
+          chapters: combinedChapters,
+          description:
+            comicInfo?.summary ||
+            `${combinedChapters.length} ${
+              combinedChapters.length === 1 ? 'chapter' : 'chapters'
+            } linked from watched folder.`,
+          isLocal: true,
+          addedAt: Date.now(),
+          defaultDirection: comicInfo?.defaultDirection,
+          volume: comicInfo?.volume,
+        };
       }
 
       return {
@@ -1563,14 +2047,32 @@ export default function App() {
 
         for (const [seriesKey, group] of bySeries.entries()) {
           try {
-            setImportStatus(`Auto-reading ${group.title}…`);
-            const parsed = await parseWatchedSeriesGroup(group.items, (done, total) => {
-              setImportStatus(
-                total > 1
-                  ? `Auto-reading ${group.title} (${done}/${total})…`
-                  : `Auto-reading ${group.title}…`
-              );
-            });
+            const normalizedGroupTitle = normalizeMatchKey(group.title);
+            const preExistingSeries = seriesListRef.current.find(
+              (s) =>
+                s.watchKey === seriesKey || normalizeMatchKey(s.title) === normalizedGroupTitle
+            );
+            const hasCoverAlready = Boolean(
+              preExistingSeries?.coverUrl &&
+                !preExistingSeries.coverUrl.startsWith('data:image/svg+xml')
+            );
+
+            setImportStatus(`Indexing ${group.title}…`);
+            const parsed = await parseWatchedSeriesGroup(
+              group.items,
+              (done, total) => {
+                setImportStatus(
+                  total > 1
+                    ? `Indexing ${group.title} (${done}/${total})…`
+                    : `Indexing ${group.title}…`
+                );
+              },
+              {
+                lazyDesktopComics: isDesktopApp(),
+                needCoverPeek: !hasCoverAlready,
+                fallbackTitle: group.title,
+              }
+            );
 
             const resolvedCandidateTitle =
               parsed.comicInfo?.series ||
@@ -1578,16 +2080,17 @@ export default function App() {
               group.title ||
               parsed.baseSeries?.title ||
               '';
-            const normalizedGroupTitle = normalizeMatchKey(group.title);
             const normalizedResolvedTitle = normalizeMatchKey(resolvedCandidateTitle);
-            const existingSeries = seriesListRef.current.find((s) => {
-              if (s.watchKey === seriesKey) return true;
-              const tKey = normalizeMatchKey(s.title);
-              return (
-                tKey === normalizedGroupTitle ||
-                (normalizedResolvedTitle.length > 0 && tKey === normalizedResolvedTitle)
-              );
-            });
+            const existingSeries =
+              preExistingSeries ??
+              seriesListRef.current.find((s) => {
+                if (s.watchKey === seriesKey) return true;
+                const tKey = normalizeMatchKey(s.title);
+                return (
+                  tKey === normalizedGroupTitle ||
+                  (normalizedResolvedTitle.length > 0 && tKey === normalizedResolvedTitle)
+                );
+              });
 
             if (existingSeries) {
               const existingNames = new Set(
@@ -1613,6 +2116,8 @@ export default function App() {
                 const nextSeries: Series = {
                   ...existingSeries,
                   watchKey: existingSeries.watchKey || seriesKey,
+                  defaultDirection:
+                    existingSeries.defaultDirection || parsed.comicInfo?.defaultDirection,
                   coverUrl: parsed.customCoverUrl || existingSeries.coverUrl,
                   chapters:
                     uniqueNewChapters.length > 0
@@ -1724,8 +2229,8 @@ export default function App() {
                 markWatchFilesImported(parsed.importedFingerprints);
               }
             }
-            // Brief pause between series so Chromium can GC extracted buffers smoothly
-            await new Promise((resolve) => window.setTimeout(resolve, 40));
+            // Brief pause between series so Chromium can stay responsive
+            await new Promise((resolve) => window.setTimeout(resolve, 16));
           } catch {
             // Skip unreadable sub-group without halting remaining series
           }
@@ -1835,22 +2340,30 @@ export default function App() {
   const handleAppendChapters = useCallback(
     async (seriesId: string, files: FileList) => {
       if (files.length === 0) return;
-      const targetSeries = seriesList.find((s) => s.id === seriesId);
-      if (!targetSeries) return;
+      const initialSeries = seriesListRef.current.find((s) => s.id === seriesId);
+      if (!initialSeries) return;
       try {
         setIsImporting(true);
         const result = await parseFilesToResult(files);
+        const targetSeries = seriesListRef.current.find((s) => s.id === seriesId);
+        if (!targetSeries) {
+          result.objectUrls.forEach((u) => URL.revokeObjectURL(u));
+          return;
+        }
         const prevUrls = localObjectUrlsRef.current.get(seriesId) ?? [];
         localObjectUrlsRef.current.set(seriesId, [...prevUrls, ...result.objectUrls]);
 
         const addedChapters = result.series.chapters;
-        const nextSeries: Series = {
-          ...targetSeries,
-          chapters: [...targetSeries.chapters, ...addedChapters],
-        };
-        setSeriesList((prev) => prev.map((s) => (s.id === seriesId ? nextSeries : s)));
+        const mergeAppended = (list: Series[]) =>
+          list.map((s) =>
+            s.id === seriesId ? { ...s, chapters: [...s.chapters, ...addedChapters] } : s
+          );
+        const updatedList = mergeAppended(seriesListRef.current);
+        seriesListRef.current = updatedList;
+        setSeriesList(mergeAppended);
 
-        if (nextSeries.isLocal) {
+        const nextSeries = updatedList.find((s) => s.id === seriesId);
+        if (nextSeries?.isLocal) {
           void persistLocalSeries(nextSeries);
         }
 
@@ -1882,26 +2395,35 @@ export default function App() {
         setImportStatus('');
       }
     },
-    [parseFilesToResult, seriesList, seriesMetaMap, showToast]
+    [parseFilesToResult, seriesMetaMap, showToast]
   );
 
   const handleDeleteSeries = useCallback(
     (seriesId: string) => {
-      const target = seriesList.find((s) => s.id === seriesId);
-      const remaining = seriesList.filter((s) => s.id !== seriesId);
+      const currentList = seriesListRef.current;
+      const target = currentList.find((s) => s.id === seriesId);
+      const remaining = currentList.filter((s) => s.id !== seriesId);
 
       const urls = localObjectUrlsRef.current.get(seriesId);
       if (urls) {
         urls.forEach((u) => URL.revokeObjectURL(u));
         localObjectUrlsRef.current.delete(seriesId);
       }
+      loadedWatchChaptersRef.current = loadedWatchChaptersRef.current.filter((entry) => {
+        if (entry.seriesId === seriesId) {
+          entry.urls.forEach((u) => URL.revokeObjectURL(u));
+          return false;
+        }
+        return true;
+      });
       const coverUrl = customCoverUrlsRef.current.get(seriesId);
       if (coverUrl) {
         URL.revokeObjectURL(coverUrl);
         customCoverUrlsRef.current.delete(seriesId);
       }
 
-      setSeriesList(remaining);
+      seriesListRef.current = remaining;
+      setSeriesList((prev) => prev.filter((s) => s.id !== seriesId));
       void removePersistedLocalSeries(seriesId);
 
       setProgressMap((prev) => {
@@ -1946,7 +2468,6 @@ export default function App() {
       editingSeriesId,
       overviewSeriesId,
       readerTarget.seriesId,
-      seriesList,
       showToast,
       trackingSeriesId,
     ]
@@ -2188,6 +2709,31 @@ export default function App() {
   const activeChapter =
     activeSeries?.chapters.find((c) => c.id === readerTarget.chapterId) ??
     activeSeries?.chapters[0];
+  const isActiveChapterAwaitingHydration = Boolean(
+    (activeChapter?.watchSource || activeChapter?.hasPersistedMedia) &&
+      activeChapter.pages.length === 0 &&
+      !(activeChapter.blocks && activeChapter.blocks.length > 0)
+  );
+
+  // If the user switches directly to the Reader tab (or restarts into it) on a lazy disk chapter,
+  // hydrate only that active chapter on demand before mounting ReaderView.
+  useEffect(() => {
+    if (
+      activeView === ActiveView.Reader &&
+      activeSeries &&
+      activeChapter &&
+      isActiveChapterAwaitingHydration
+    ) {
+      void hydrateWatchedChapter(activeSeries.id, activeChapter.id);
+    }
+  }, [
+    activeView,
+    activeSeries,
+    activeChapter,
+    isActiveChapterAwaitingHydration,
+    hydrateWatchedChapter,
+  ]);
+
   const activeProgress = activeSeries ? progressMap[activeSeries.id] : undefined;
   const editingSeries = editingSeriesId
     ? orderedSeriesList.find((s) => s.id === editingSeriesId) ?? null
@@ -2272,6 +2818,7 @@ export default function App() {
           onImportBackup={handleImportBackup}
           isImporting={isImporting}
           importStatus={importStatus}
+          isLoadingLibrary={!isLocalHydrated}
         />
       )}
 
@@ -2287,7 +2834,24 @@ export default function App() {
       {activeView === ActiveView.Reader &&
         activeSeries &&
         activeChapter &&
-        (activeChapter.contentType === 'novel' ? (
+        (isActiveChapterAwaitingHydration ? (
+          <main className="flex-1 flex flex-col items-center justify-center bg-[#0C0C0E] px-6 text-center select-none">
+            <div className="w-8 h-8 rounded-full border-2 border-[#E11D48] border-t-transparent animate-spin mb-4" />
+            <p className="text-sm font-medium text-[#F4F4F5]">
+              Opening {activeChapter.name}…
+            </p>
+            <p className="mt-1 text-xs text-[#A1A1AA]">
+              Reading pages directly from your watched folder
+            </p>
+            <button
+              type="button"
+              onClick={() => setActiveView(ActiveView.Library)}
+              className="mt-5 px-3.5 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.1] text-xs text-[#D4D4D8] cursor-pointer"
+            >
+              Back to Library
+            </button>
+          </main>
+        ) : activeChapter.contentType === 'novel' ? (
           <NovelReaderView
             key={`${activeSeries.id}-${activeChapter.id}-${readerTarget.jumpNonce}`}
             series={activeSeries}

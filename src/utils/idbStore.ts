@@ -1,9 +1,10 @@
-import { Chapter, ComicPage, NovelBlock, Series } from '../types/reader';
+import { Chapter, ComicPage, NovelBlock, Series, WatchChapterSource } from '../types/reader';
 
 const DB_NAME = 'koma_reader_library_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_SERIES = 'local_series';
 const STORE_COVERS = 'custom_covers';
+const STORE_CHAPTER_MEDIA = 'chapter_media';
 
 interface StoredPage {
   id: string;
@@ -26,6 +27,14 @@ interface StoredNovelBlockImage {
 
 type StoredNovelBlock = Exclude<NovelBlock, { type: 'image' }> | StoredNovelBlockImage;
 
+interface StoredChapterMediaRecord {
+  key: string; // `${seriesId}::${chapterId}`
+  seriesId: string;
+  chapterId: string;
+  pages: StoredPage[];
+  blocks?: StoredNovelBlock[];
+}
+
 interface StoredChapter {
   id: string;
   name: string;
@@ -37,6 +46,9 @@ interface StoredChapter {
   wordCount?: number;
   illustrationCount?: number;
   sourceType: Chapter['sourceType'];
+  watchSource?: WatchChapterSource;
+  estimatedPages?: number;
+  externalMedia?: boolean;
 }
 
 interface StoredSeriesRecord {
@@ -70,6 +82,9 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_COVERS)) {
         db.createObjectStore(STORE_COVERS, { keyPath: 'seriesId' });
       }
+      if (!db.objectStoreNames.contains(STORE_CHAPTER_MEDIA)) {
+        db.createObjectStore(STORE_CHAPTER_MEDIA, { keyPath: 'key' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error('Failed to open IndexedDB'));
@@ -90,17 +105,115 @@ async function urlToBlobIfObjectUrl(url: string): Promise<{ blob?: Blob; url?: s
   return { url };
 }
 
+function getAllFast<T>(tx: IDBTransaction, storeName: string): Promise<T[]> {
+  return new Promise((resolve) => {
+    if (!tx.objectStoreNames.contains(storeName)) {
+      resolve([]);
+      return;
+    }
+    const store = tx.objectStore(storeName);
+    try {
+      const req = store.getAll();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as T[]) : []);
+      req.onerror = () => resolve([]);
+    } catch {
+      const items: T[] = [];
+      const curReq = store.openCursor();
+      curReq.onsuccess = () => {
+        const cursor = curReq.result;
+        if (cursor) {
+          items.push(cursor.value as T);
+          cursor.continue();
+        } else {
+          resolve(items);
+        }
+      };
+      curReq.onerror = () => resolve(items);
+    }
+  });
+}
+
+async function readAllWithCursor<T>(
+  db: IDBDatabase,
+  storeName: string,
+  onItem: (item: T) => void
+): Promise<void> {
+  if (!db.objectStoreNames.contains(storeName)) return;
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (cursor) {
+        try {
+          onItem(cursor.value as T);
+        } catch {
+          // Skip malformed record safely
+        }
+        cursor.continue();
+      } else {
+        resolve();
+      }
+    };
+    req.onerror = () => resolve();
+  });
+}
+
 /**
- * Serializes and saves an imported local Series (including all Blob pages & embedded images)
- * into IndexedDB so it survives full browser refreshes.
+ * Serializes and saves an imported local Series into IndexedDB.
+ * - Lazy desktop watch-folder chapters store only lightweight watchSource pointers (0 duplicate page bytes).
+ * - Manually imported/browser chapters save media per-chapter in `chapter_media` to keep series metadata lightweight.
+ * - Already-persisted unhydrated chapters (`hasPersistedMedia` with empty pages) keep their existing `chapter_media` intact.
  */
 export async function persistLocalSeries(series: Series): Promise<void> {
   try {
     const db = await openDb();
     const coverData = await urlToBlobIfObjectUrl(series.coverUrl);
+    const hasExternalStore = db.objectStoreNames.contains(STORE_CHAPTER_MEDIA);
 
     const storedChapters: StoredChapter[] = [];
     for (const ch of series.chapters) {
+      const isLazyWatchChapter = Boolean(ch.watchSource && ch.watchSource.files.length > 0);
+      if (isLazyWatchChapter) {
+        storedChapters.push({
+          id: ch.id,
+          name: ch.name,
+          subtitle: ch.subtitle,
+          contentType: ch.contentType,
+          pages: [],
+          footnotes: ch.footnotes,
+          wordCount: ch.wordCount,
+          illustrationCount: ch.illustrationCount,
+          sourceType: ch.sourceType,
+          watchSource: ch.watchSource,
+          estimatedPages: ch.estimatedPages,
+          externalMedia: false,
+        });
+        continue;
+      }
+
+      const isAlreadyExternalUnhydrated =
+        Boolean(ch.hasPersistedMedia) &&
+        ch.pages.length === 0 &&
+        !(ch.blocks && ch.blocks.length > 0);
+      if (isAlreadyExternalUnhydrated && hasExternalStore) {
+        storedChapters.push({
+          id: ch.id,
+          name: ch.name,
+          subtitle: ch.subtitle,
+          contentType: ch.contentType,
+          pages: [],
+          footnotes: ch.footnotes,
+          wordCount: ch.wordCount,
+          illustrationCount: ch.illustrationCount,
+          sourceType: ch.sourceType,
+          watchSource: ch.watchSource,
+          estimatedPages: ch.estimatedPages,
+          externalMedia: true,
+        });
+        continue;
+      }
+
       const storedPages: StoredPage[] = [];
       for (const p of ch.pages) {
         const media = await urlToBlobIfObjectUrl(p.url);
@@ -135,18 +248,51 @@ export async function persistLocalSeries(series: Series): Promise<void> {
         }
       }
 
-      storedChapters.push({
-        id: ch.id,
-        name: ch.name,
-        subtitle: ch.subtitle,
-        contentType: ch.contentType,
-        pages: storedPages,
-        blocks: storedBlocks,
-        footnotes: ch.footnotes,
-        wordCount: ch.wordCount,
-        illustrationCount: ch.illustrationCount,
-        sourceType: ch.sourceType,
-      });
+      if (hasExternalStore && (storedPages.length > 0 || (storedBlocks && storedBlocks.length > 0))) {
+        const mediaRecord: StoredChapterMediaRecord = {
+          key: `${series.id}::${ch.id}`,
+          seriesId: series.id,
+          chapterId: ch.id,
+          pages: storedPages,
+          blocks: storedBlocks,
+        };
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_CHAPTER_MEDIA, 'readwrite');
+          tx.objectStore(STORE_CHAPTER_MEDIA).put(mediaRecord);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+
+        storedChapters.push({
+          id: ch.id,
+          name: ch.name,
+          subtitle: ch.subtitle,
+          contentType: ch.contentType,
+          pages: [],
+          footnotes: ch.footnotes,
+          wordCount: ch.wordCount,
+          illustrationCount: ch.illustrationCount,
+          sourceType: ch.sourceType,
+          watchSource: ch.watchSource,
+          estimatedPages: ch.estimatedPages ?? storedPages.length,
+          externalMedia: true,
+        });
+      } else {
+        storedChapters.push({
+          id: ch.id,
+          name: ch.name,
+          subtitle: ch.subtitle,
+          contentType: ch.contentType,
+          pages: storedPages,
+          blocks: storedBlocks,
+          footnotes: ch.footnotes,
+          wordCount: ch.wordCount,
+          illustrationCount: ch.illustrationCount,
+          sourceType: ch.sourceType,
+          watchSource: ch.watchSource,
+          estimatedPages: ch.estimatedPages,
+        });
+      }
     }
 
     const record: StoredSeriesRecord = {
@@ -178,73 +324,85 @@ export async function persistLocalSeries(series: Series): Promise<void> {
 }
 
 /**
- * Loads all persisted local series from IndexedDB and hydrates fresh Object URLs.
+ * Fast startup manifest loader:
+ * Reads ONLY series metadata (`local_series`) and cover thumbnails (`custom_covers`) in a single transaction,
+ * skipping `chapter_media` completely so the Library shelf renders immediately even with huge collections.
  */
 export async function loadPersistedLocalSeries(): Promise<{
   seriesList: Series[];
   urlMap: Map<string, string[]>;
+  customCovers: Map<string, string>;
+  legacyMigrationIds: string[];
 }> {
   const urlMap = new Map<string, string[]>();
+  const customCovers = new Map<string, string>();
+  const legacyMigrationIds: string[] = [];
+
   try {
     const db = await openDb();
-    const records = await new Promise<StoredSeriesRecord[]>((resolve, reject) => {
-      const tx = db.transaction(STORE_SERIES, 'readonly');
-      const req = tx.objectStore(STORE_SERIES).getAll();
-      req.onsuccess = () => resolve((req.result as StoredSeriesRecord[]) ?? []);
-      req.onerror = () => reject(req.error);
-    });
+    const storeNames = [STORE_SERIES];
+    if (db.objectStoreNames.contains(STORE_COVERS)) {
+      storeNames.push(STORE_COVERS);
+    }
+
+    const tx = db.transaction(storeNames, 'readonly');
+    const [records, coverRows] = await Promise.all([
+      getAllFast<StoredSeriesRecord>(tx, STORE_SERIES),
+      getAllFast<{ seriesId: string; blob: Blob }>(tx, STORE_COVERS),
+    ]);
     db.close();
 
-    records.sort((a, b) => b.savedAt - a.savedAt);
+    for (const row of coverRows) {
+      if (row?.blob) {
+        customCovers.set(row.seriesId, URL.createObjectURL(row.blob));
+      }
+    }
+
+    records.sort((a, b) => (b.savedAt ?? 0) - (a.savedAt ?? 0));
 
     const seriesList: Series[] = records.map((rec) => {
       const createdUrls: string[] = [];
-      const toUrl = (blob?: Blob, fallback?: string): string => {
-        if (blob) {
-          const u = URL.createObjectURL(blob);
-          createdUrls.push(u);
-          return u;
+      let coverUrl = rec.coverUrl ?? '';
+      if (rec.coverBlob) {
+        coverUrl = URL.createObjectURL(rec.coverBlob);
+        createdUrls.push(coverUrl);
+      }
+
+      let needsLegacyMigration = false;
+
+      const chapters: Chapter[] = (rec.chapters ?? []).map((ch) => {
+        const isWatch = Boolean(ch.watchSource && ch.watchSource.files.length > 0);
+        const inlinePageCount = ch.pages?.length ?? 0;
+        const inlineBlockCount = ch.blocks?.length ?? 0;
+        const hasInlineData = inlinePageCount > 0 || inlineBlockCount > 0;
+
+        if (hasInlineData) {
+          needsLegacyMigration = true;
         }
-        return fallback ?? '';
-      };
 
-      const coverUrl = toUrl(rec.coverBlob, rec.coverUrl);
-      const chapters: Chapter[] = rec.chapters.map((ch) => {
-        const pages: ComicPage[] = ch.pages.map((p) => ({
-          id: p.id,
-          name: p.name,
-          width: p.width,
-          height: p.height,
-          alt: p.alt,
-          url: toUrl(p.blob, p.url),
-        }));
-
-        const blocks: NovelBlock[] | undefined = ch.blocks?.map((b) => {
-          if (b.type === 'image') {
-            return {
-              id: b.id,
-              type: 'image',
-              alt: b.alt,
-              caption: b.caption,
-              url: toUrl(b.blob, b.url),
-            };
-          }
-          return b;
-        });
+        const estimatedPages =
+          ch.estimatedPages ?? (inlinePageCount > 0 ? inlinePageCount : undefined);
 
         return {
           id: ch.id,
           name: ch.name,
           subtitle: ch.subtitle,
           contentType: ch.contentType,
-          pages,
-          blocks,
+          pages: [],
+          blocks: undefined,
           footnotes: ch.footnotes,
           wordCount: ch.wordCount,
           illustrationCount: ch.illustrationCount,
           sourceType: ch.sourceType,
+          watchSource: ch.watchSource,
+          estimatedPages,
+          hasPersistedMedia: !isWatch && (Boolean(ch.externalMedia) || hasInlineData),
         };
       });
+
+      if (needsLegacyMigration) {
+        legacyMigrationIds.push(rec.id);
+      }
 
       urlMap.set(rec.id, createdUrls);
 
@@ -265,19 +423,216 @@ export async function loadPersistedLocalSeries(): Promise<{
       };
     });
 
-    return { seriesList, urlMap };
+    return { seriesList, urlMap, customCovers, legacyMigrationIds };
   } catch {
-    return { seriesList: [], urlMap };
+    return { seriesList: [], urlMap, customCovers, legacyMigrationIds };
+  }
+}
+
+/**
+ * Loads media (page blobs or novel blocks) for a single chapter on demand when opened in the reader.
+ */
+export async function loadChapterMedia(
+  seriesId: string,
+  chapterId: string
+): Promise<{
+  pages: ComicPage[];
+  blocks?: NovelBlock[];
+  objectUrls: string[];
+} | null> {
+  try {
+    const db = await openDb();
+    let storedPages: StoredPage[] | undefined;
+    let storedBlocks: StoredNovelBlock[] | undefined;
+
+    if (db.objectStoreNames.contains(STORE_CHAPTER_MEDIA)) {
+      const mediaRec = await new Promise<StoredChapterMediaRecord | undefined>((resolve) => {
+        const tx = db.transaction(STORE_CHAPTER_MEDIA, 'readonly');
+        const req = tx.objectStore(STORE_CHAPTER_MEDIA).get(`${seriesId}::${chapterId}`);
+        req.onsuccess = () => resolve(req.result as StoredChapterMediaRecord | undefined);
+        req.onerror = () => resolve(undefined);
+      });
+      if (mediaRec) {
+        storedPages = mediaRec.pages;
+        storedBlocks = mediaRec.blocks;
+      }
+    }
+
+    // Legacy fallback if record still lives inline inside STORE_SERIES before background migration finishes
+    if (!storedPages && !storedBlocks && db.objectStoreNames.contains(STORE_SERIES)) {
+      const seriesRec = await new Promise<StoredSeriesRecord | undefined>((resolve) => {
+        const tx = db.transaction(STORE_SERIES, 'readonly');
+        const req = tx.objectStore(STORE_SERIES).get(seriesId);
+        req.onsuccess = () => resolve(req.result as StoredSeriesRecord | undefined);
+        req.onerror = () => resolve(undefined);
+      });
+      const legacyCh = seriesRec?.chapters.find((c) => c.id === chapterId);
+      if (legacyCh) {
+        storedPages = legacyCh.pages;
+        storedBlocks = legacyCh.blocks;
+      }
+    }
+
+    db.close();
+
+    if (!storedPages && !storedBlocks) return null;
+
+    const objectUrls: string[] = [];
+    const toUrl = (blob?: Blob, fallback?: string): string => {
+      if (blob) {
+        const u = URL.createObjectURL(blob);
+        objectUrls.push(u);
+        return u;
+      }
+      return fallback ?? '';
+    };
+
+    const pages: ComicPage[] = (storedPages ?? []).map((p) => ({
+      id: p.id,
+      name: p.name,
+      width: p.width,
+      height: p.height,
+      alt: p.alt,
+      url: toUrl(p.blob, p.url),
+    }));
+
+    const blocks: NovelBlock[] | undefined = storedBlocks?.map((b) => {
+      if (b.type === 'image') {
+        return {
+          id: b.id,
+          type: 'image',
+          alt: b.alt,
+          caption: b.caption,
+          url: toUrl(b.blob, b.url),
+        };
+      }
+      return b;
+    });
+
+    return { pages, blocks, objectUrls };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Quiet background migration that moves any v1 inline chapter blobs out of `local_series`
+ * into per-chapter `chapter_media` records (or strips redundant watch-folder blobs) so
+ * every future app launch reads only tiny metadata objects.
+ */
+export async function migrateLegacySeriesMedia(seriesIds: string[]): Promise<void> {
+  if (seriesIds.length === 0) return;
+  try {
+    const db = await openDb();
+    if (!db.objectStoreNames.contains(STORE_CHAPTER_MEDIA)) {
+      db.close();
+      return;
+    }
+
+    for (const seriesId of seriesIds) {
+      try {
+        const rec = await new Promise<StoredSeriesRecord | undefined>((resolve) => {
+          const tx = db.transaction(STORE_SERIES, 'readonly');
+          const req = tx.objectStore(STORE_SERIES).get(seriesId);
+          req.onsuccess = () => resolve(req.result as StoredSeriesRecord | undefined);
+          req.onerror = () => resolve(undefined);
+        });
+        if (!rec) continue;
+
+        let changed = false;
+        const cleanedChapters: StoredChapter[] = [];
+
+        for (const ch of rec.chapters) {
+          const hasWatch = Boolean(ch.watchSource && ch.watchSource.files.length > 0);
+          const hasInline = (ch.pages?.length ?? 0) > 0 || (ch.blocks?.length ?? 0) > 0;
+
+          if (!hasInline) {
+            cleanedChapters.push(ch);
+            continue;
+          }
+
+          changed = true;
+          if (hasWatch) {
+            cleanedChapters.push({
+              ...ch,
+              pages: [],
+              blocks: undefined,
+              estimatedPages: ch.estimatedPages ?? (ch.pages.length > 0 ? ch.pages.length : undefined),
+              externalMedia: false,
+            });
+          } else {
+            const mediaRec: StoredChapterMediaRecord = {
+              key: `${rec.id}::${ch.id}`,
+              seriesId: rec.id,
+              chapterId: ch.id,
+              pages: ch.pages ?? [],
+              blocks: ch.blocks,
+            };
+            await new Promise<void>((resolve, reject) => {
+              const tx = db.transaction(STORE_CHAPTER_MEDIA, 'readwrite');
+              tx.objectStore(STORE_CHAPTER_MEDIA).put(mediaRec);
+              tx.oncomplete = () => resolve();
+              tx.onerror = () => reject(tx.error);
+            });
+            cleanedChapters.push({
+              ...ch,
+              pages: [],
+              blocks: undefined,
+              estimatedPages: ch.estimatedPages ?? (ch.pages.length > 0 ? ch.pages.length : undefined),
+              externalMedia: true,
+            });
+          }
+
+          await new Promise((resolve) => window.setTimeout(resolve, 10));
+        }
+
+        if (changed) {
+          await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction(STORE_SERIES, 'readwrite');
+            tx.objectStore(STORE_SERIES).put({ ...rec, chapters: cleanedChapters });
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+          });
+        }
+      } catch {
+        // Continue remaining records
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+    }
+
+    db.close();
+  } catch {
+    // Ignore non-fatal background migration failures
   }
 }
 
 export async function removePersistedLocalSeries(seriesId: string): Promise<void> {
   try {
     const db = await openDb();
+    const stores = [STORE_SERIES, STORE_COVERS];
+    if (db.objectStoreNames.contains(STORE_CHAPTER_MEDIA)) {
+      stores.push(STORE_CHAPTER_MEDIA);
+    }
+
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORE_SERIES, STORE_COVERS], 'readwrite');
+      const tx = db.transaction(stores, 'readwrite');
       tx.objectStore(STORE_SERIES).delete(seriesId);
       tx.objectStore(STORE_COVERS).delete(seriesId);
+
+      if (db.objectStoreNames.contains(STORE_CHAPTER_MEDIA)) {
+        const mediaStore = tx.objectStore(STORE_CHAPTER_MEDIA);
+        const prefix = `${seriesId}::`;
+        const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+        const cursorReq = mediaStore.openCursor(range);
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (cursor) {
+            cursor.delete();
+            cursor.continue();
+          }
+        };
+      }
+
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -285,6 +640,28 @@ export async function removePersistedLocalSeries(seriesId: string): Promise<void
   } catch {
     // Ignore errors
   }
+}
+
+function measureStoredChapterBytes(
+  pages: StoredPage[] | undefined,
+  blocks: StoredNovelBlock[] | undefined
+): number {
+  let chBytes = 0;
+  for (const p of pages ?? []) {
+    chBytes += p.blob?.size ?? 0;
+  }
+  if (blocks) {
+    for (const b of blocks) {
+      if (b.type === 'image') {
+        chBytes += b.blob?.size ?? 0;
+      } else if (b.type === 'heading') {
+        chBytes += b.text.length;
+      } else if (b.type === 'paragraph' || b.type === 'blockquote') {
+        for (const r of b.runs) chBytes += r.text.length;
+      }
+    }
+  }
+  return chBytes;
 }
 
 export async function getStoredSeriesSizeMap(): Promise<{
@@ -298,39 +675,29 @@ export async function getStoredSeriesSizeMap(): Promise<{
 
   try {
     const db = await openDb();
-    const [records, coverRows] = await Promise.all([
-      new Promise<StoredSeriesRecord[]>((resolve, reject) => {
-        const tx = db.transaction(STORE_SERIES, 'readonly');
-        const req = tx.objectStore(STORE_SERIES).getAll();
-        req.onsuccess = () => resolve((req.result as StoredSeriesRecord[]) ?? []);
-        req.onerror = () => reject(req.error);
-      }),
-      new Promise<{ seriesId: string; blob: Blob }[]>((resolve, reject) => {
-        const tx = db.transaction(STORE_COVERS, 'readonly');
-        const req = tx.objectStore(STORE_COVERS).getAll();
-        req.onsuccess = () => resolve((req.result as { seriesId: string; blob: Blob }[]) ?? []);
-        req.onerror = () => reject(req.error);
-      }),
-    ]);
+    const records: StoredSeriesRecord[] = [];
+    const mediaByKey = new Map<string, StoredChapterMediaRecord>();
+    const coverRows: { seriesId: string; blob: Blob }[] = [];
+
+    await readAllWithCursor<StoredSeriesRecord>(db, STORE_SERIES, (r) => records.push(r));
+    await readAllWithCursor<StoredChapterMediaRecord>(db, STORE_CHAPTER_MEDIA, (m) =>
+      mediaByKey.set(m.key, m)
+    );
+    await readAllWithCursor<{ seriesId: string; blob: Blob }>(db, STORE_COVERS, (c) =>
+      coverRows.push(c)
+    );
     db.close();
 
     for (const rec of records) {
       let sBytes = rec.coverBlob?.size ?? 0;
       for (const ch of rec.chapters) {
-        let chBytes = 0;
-        for (const p of ch.pages) {
-          chBytes += p.blob?.size ?? 0;
-        }
-        if (ch.blocks) {
-          for (const b of ch.blocks) {
-            if (b.type === 'image') {
-              chBytes += b.blob?.size ?? 0;
-            } else if (b.type === 'heading') {
-              chBytes += b.text.length;
-            } else if (b.type === 'paragraph' || b.type === 'blockquote') {
-              for (const r of b.runs) chBytes += r.text.length;
-            }
-          }
+        const external = ch.externalMedia ? mediaByKey.get(`${rec.id}::${ch.id}`) : undefined;
+        let chBytes = measureStoredChapterBytes(
+          external ? external.pages : ch.pages,
+          external ? external.blocks : ch.blocks
+        );
+        if (chBytes === 0 && ch.watchSource) {
+          chBytes = ch.watchSource.files.reduce((acc, f) => acc + (f.size || 0), 0);
         }
         chapterBytes.set(`${rec.id}:${ch.id}`, chBytes);
         sBytes += chBytes;
@@ -370,12 +737,10 @@ export async function loadCustomCovers(): Promise<Map<string, string>> {
   const result = new Map<string, string>();
   try {
     const db = await openDb();
-    const rows = await new Promise<{ seriesId: string; blob: Blob }[]>((resolve, reject) => {
-      const tx = db.transaction(STORE_COVERS, 'readonly');
-      const req = tx.objectStore(STORE_COVERS).getAll();
-      req.onsuccess = () => resolve((req.result as { seriesId: string; blob: Blob }[]) ?? []);
-      req.onerror = () => reject(req.error);
-    });
+    const rows: { seriesId: string; blob: Blob }[] = [];
+    await readAllWithCursor<{ seriesId: string; blob: Blob }>(db, STORE_COVERS, (row) =>
+      rows.push(row)
+    );
     db.close();
     for (const row of rows) {
       if (row.blob) {

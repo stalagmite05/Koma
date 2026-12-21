@@ -157,10 +157,11 @@ function openHandlesDb(): Promise<IDBDatabase> {
 
 async function readBrowserHandles(): Promise<BrowserDirHandle[]> {
   if (typeof indexedDB === 'undefined') return [];
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openHandlesDb();
+    db = await openHandlesDb();
     return await new Promise<BrowserDirHandle[]>((resolve) => {
-      const tx = db.transaction(BROWSER_HANDLES_STORE, 'readonly');
+      const tx = db!.transaction(BROWSER_HANDLES_STORE, 'readonly');
       const req = tx.objectStore(BROWSER_HANDLES_STORE).get(BROWSER_HANDLES_KEY);
       req.onsuccess = () => {
         const res = req.result;
@@ -170,21 +171,26 @@ async function readBrowserHandles(): Promise<BrowserDirHandle[]> {
     });
   } catch {
     return [];
+  } finally {
+    db?.close();
   }
 }
 
 async function writeBrowserHandles(handles: BrowserDirHandle[]): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openHandlesDb();
+    db = await openHandlesDb();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(BROWSER_HANDLES_STORE, 'readwrite');
+      const tx = db!.transaction(BROWSER_HANDLES_STORE, 'readwrite');
       tx.objectStore(BROWSER_HANDLES_STORE).put(handles, BROWSER_HANDLES_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
   } catch {
     // Ignore IDB errors
+  } finally {
+    db?.close();
   }
 }
 
@@ -451,7 +457,12 @@ export async function scanWatchFolders(interactive = false): Promise<WatchScanBu
   return { folders, files, supported: true };
 }
 
-export async function loadWatchedFileAsFile(item: WatchedFileItem): Promise<File> {
+export async function loadWatchedFileAsFile(
+  item: Pick<
+    WatchedFileItem,
+    'fullPath' | 'name' | 'mtimeMs' | 'isImage' | 'seriesTitle' | 'chapterName'
+  > & { file?: File }
+): Promise<File> {
   let file: File;
   if (item.file) {
     file = item.file;

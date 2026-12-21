@@ -227,7 +227,9 @@ export function estimateNovelPages(wordCount: number): number {
   return Math.max(1, Math.round(wordCount / WORDS_PER_NOVEL_PAGE));
 }
 
-export function getSeriesWordAndPageCounts(chapters: { contentType: 'images' | 'novel'; wordCount?: number; pages: unknown[] }[]): {
+export function getSeriesWordAndPageCounts(
+  chapters: { contentType: 'images' | 'novel'; wordCount?: number; pages: unknown[]; estimatedPages?: number }[]
+): {
   words: number;
   pages: number;
   isNovel: boolean;
@@ -242,7 +244,7 @@ export function getSeriesWordAndPageCounts(chapters: { contentType: 'images' | '
       words += w;
       pages += estimateNovelPages(w);
     } else {
-      pages += ch.pages.length;
+      pages += ch.pages.length > 0 ? ch.pages.length : (ch.estimatedPages ?? 0);
     }
   }
   return { words, pages, isNovel: hasNovel };

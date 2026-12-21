@@ -430,7 +430,13 @@ export function ReaderView({
     (delta: 1 | -1) => {
       const nextSpreadIdx = activeSpreadIdx + delta;
       if (nextSpreadIdx < 0) {
-        if (prevChapter) onSelectChapter(prevChapter.id, prevChapter.pages.length - 1, 0);
+        if (prevChapter) {
+          onSelectChapter(
+            prevChapter.id,
+            prevChapter.pages.length > 0 ? prevChapter.pages.length - 1 : -1,
+            0
+          );
+        }
         return;
       }
       if (nextSpreadIdx >= spreads.length) {
@@ -1663,7 +1669,11 @@ export function ReaderView({
                           {String(idx + 1).padStart(2, '0')}. {ch.name}
                         </p>
                         <p className="text-[11px] text-[#71717A] font-mono tabular-nums">
-                          {ch.pages.length} {ch.pages.length === 1 ? 'page' : 'pages'}
+                          {ch.pages.length > 0
+                            ? `${ch.pages.length} ${ch.pages.length === 1 ? 'page' : 'pages'}`
+                            : ch.estimatedPages
+                              ? `${ch.estimatedPages} ${ch.estimatedPages === 1 ? 'page' : 'pages'}`
+                              : ch.subtitle || 'On disk'}
                         </p>
                       </div>
                       {isDone && (
@@ -1755,6 +1765,10 @@ export function ReaderView({
                               src={bm.thumbnailUrl}
                               alt={bm.label}
                               referrerPolicy="no-referrer"
+                              onError={(e) => {
+                                const btn = e.currentTarget.parentElement;
+                                if (btn) btn.style.display = 'none';
+                              }}
                               className="w-full h-full object-cover"
                             />
                           </button>

@@ -642,12 +642,18 @@ export function SeriesOverviewModal({
                   const isCurrent = progress?.chapterId === chapter.id;
                   const isCompleted = completedIds.includes(chapter.id);
                   const isNovelCh = chapter.contentType === 'novel';
+                  const comicPageCount =
+                    chapter.pages.length > 0
+                      ? chapter.pages.length
+                      : (chapter.estimatedPages ?? 0);
                   const totalUnits = isNovelCh
                     ? chapter.blocks?.length ?? 1
-                    : chapter.pages.length;
+                    : Math.max(1, comicPageCount);
                   const estMinutes = isNovelCh
                     ? Math.max(1, Math.round((chapter.wordCount ?? 0) / 230))
-                    : Math.max(1, Math.round(chapter.pages.length * 0.6));
+                    : comicPageCount > 0
+                      ? Math.max(1, Math.round(comicPageCount * 0.6))
+                      : 0;
                   const chWords = chapter.wordCount ?? 0;
 
                   return (
@@ -726,8 +732,12 @@ export function SeriesOverviewModal({
                                 {chapter.subtitle ? `${chapter.subtitle} · ` : ''}
                                 {isNovelCh
                                   ? `${chWords.toLocaleString()}w · ~${estimateNovelPages(chWords)} pp`
-                                  : `${chapter.pages.length} ${chapter.pages.length === 1 ? 'page' : 'pages'}`}
-                                {` · ~${estMinutes} min`}
+                                  : comicPageCount > 0
+                                    ? `${comicPageCount} ${comicPageCount === 1 ? 'page' : 'pages'}`
+                                    : chapter.watchSource
+                                      ? 'On disk'
+                                      : '0 pages'}
+                                {estMinutes > 0 ? ` · ~${estMinutes} min` : ''}
                               </p>
                             </div>
                           </div>

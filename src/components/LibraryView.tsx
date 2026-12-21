@@ -84,6 +84,7 @@ interface LibraryViewProps {
   onImportBackup: (file: File) => void;
   isImporting: boolean;
   importStatus: string;
+  isLoadingLibrary?: boolean;
 }
 
 function formatDurationShort(totalSec: number): string {
@@ -170,6 +171,7 @@ export function LibraryView({
   onImportBackup,
   isImporting,
   importStatus,
+  isLoadingLibrary = false,
 }: LibraryViewProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [dragTargetSeriesId, setDragTargetSeriesId] = useState<string | null>(null);
@@ -179,25 +181,30 @@ export function LibraryView({
   const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null);
   const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
 
+  const seriesCount = seriesList.length;
+
   useEffect(() => {
     if (typeof navigator === 'undefined' || !navigator.storage?.estimate) return;
     let active = true;
-    navigator.storage
-      .estimate()
-      .then((est) => {
-        if (!active || !est) return;
-        setStorageInfo({
-          usageBytes: est.usage ?? 0,
-          quotaBytes: est.quota ?? 0,
+    const timer = window.setTimeout(() => {
+      navigator.storage
+        .estimate()
+        .then((est) => {
+          if (!active || !est) return;
+          setStorageInfo({
+            usageBytes: est.usage ?? 0,
+            quotaBytes: est.quota ?? 0,
+          });
+        })
+        .catch(() => {
+          // Storage estimate unavailable
         });
-      })
-      .catch(() => {
-        // Storage estimate unavailable
-      });
+    }, 350);
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
-  }, [seriesList]);
+  }, [seriesCount]);
   const [statusFilter, setStatusFilter] = useState<'all' | ReadingStatus>('all');
   const [tagFilter, setTagFilter] = useState<string>('all');
   const [collectionFilter, setCollectionFilter] = useState<string>('all');
@@ -244,8 +251,12 @@ export function LibraryView({
     const currentCh = series.chapters[currentIdx];
     const totalUnits =
       currentCh?.contentType === 'novel'
-        ? currentCh.blocks?.length ?? 1
-        : currentCh?.pages.length ?? 1;
+        ? currentCh.blocks?.length ?? currentCh.estimatedPages ?? 1
+        : currentCh
+        ? currentCh.pages.length > 0
+          ? currentCh.pages.length
+          : currentCh.estimatedPages ?? 1
+        : 1;
     const pageFrac = currentCh
       ? (prog.pageIndex + prog.pageRatio) / Math.max(1, totalUnits)
       : 0;
@@ -287,11 +298,15 @@ export function LibraryView({
     };
   };
 
-  const sortedByRecent = [...seriesList].sort((a, b) => {
-    const tA = progressMap[a.id]?.updatedAt ?? 0;
-    const tB = progressMap[b.id]?.updatedAt ?? 0;
-    return tB - tA;
-  });
+  const sortedByRecent = useMemo(
+    () =>
+      [...seriesList].sort((a, b) => {
+        const tA = progressMap[a.id]?.updatedAt ?? 0;
+        const tB = progressMap[b.id]?.updatedAt ?? 0;
+        return tB - tA;
+      }),
+    [seriesList, progressMap]
+  );
 
   const heroSeries = sortedByRecent[0] ?? seriesList[0];
   const heroProgress = heroSeries ? progressMap[heroSeries.id] : undefined;
@@ -347,6 +362,11 @@ export function LibraryView({
         const s = seriesById.get(prog.seriesId)!;
         const ch = s.chapters.find((c) => c.id === prog.chapterId) ?? s.chapters[0];
         const isNovelCh = ch?.contentType === 'novel';
+        const chTotalPages = ch
+          ? ch.pages.length > 0
+            ? ch.pages.length
+            : ch.estimatedPages ?? 0
+          : 0;
         return {
           key: `prog-${prog.seriesId}-${prog.chapterId}`,
           seriesId: s.id,
@@ -358,8 +378,10 @@ export function LibraryView({
           pageRatio: prog.pageRatio,
           metaText: ch
             ? isNovelCh
-              ? `¶${prog.pageIndex + 1} / ${ch.blocks?.length ?? 1}`
-              : `Page ${prog.pageIndex + 1} / ${ch.pages.length}`
+              ? `¶${prog.pageIndex + 1} / ${ch.blocks?.length ?? ch.estimatedPages ?? 1}`
+              : chTotalPages > 0
+              ? `Page ${prog.pageIndex + 1} / ${chTotalPages}`
+              : `Page ${prog.pageIndex + 1}`
             : 'In progress',
           timestamp: prog.updatedAt,
           canOpen: Boolean(ch),
@@ -397,20 +419,24 @@ export function LibraryView({
   }, [seriesList, seriesMetaMap]);
 
   const allTags = useMemo(() => {
+    const activeIds = new Set(seriesList.map((s) => s.id));
     const set = new Set<string>();
-    for (const meta of Object.values(seriesMetaMap)) {
+    for (const [id, meta] of Object.entries(seriesMetaMap)) {
+      if (!activeIds.has(id)) continue;
       for (const t of meta.tags) set.add(t);
     }
     return Array.from(set).sort();
-  }, [seriesMetaMap]);
+  }, [seriesList, seriesMetaMap]);
 
   const allCollections = useMemo(() => {
+    const activeIds = new Set(seriesList.map((s) => s.id));
     const set = new Set<string>();
-    for (const meta of Object.values(seriesMetaMap)) {
+    for (const [id, meta] of Object.entries(seriesMetaMap)) {
+      if (!activeIds.has(id)) continue;
       for (const c of meta.collections ?? []) set.add(c);
     }
     return Array.from(set).sort();
-  }, [seriesMetaMap]);
+  }, [seriesList, seriesMetaMap]);
 
   const filteredSeries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -634,7 +660,11 @@ export function LibraryView({
                       <span className="font-mono tabular-nums text-[#F4F4F5]">
                         {heroChapter.contentType === 'novel'
                           ? `¶${heroTarget.pageIndex + 1}`
-                          : `Page ${heroTarget.pageIndex + 1} / ${heroChapter.pages.length}`}
+                          : heroChapter.pages.length > 0
+                          ? `Page ${heroTarget.pageIndex + 1} / ${heroChapter.pages.length}`
+                          : heroChapter.estimatedPages
+                          ? `Page ${heroTarget.pageIndex + 1} / ${heroChapter.estimatedPages}`
+                          : `Page ${heroTarget.pageIndex + 1}`}
                       </span>
                     </>
                   )}
@@ -707,7 +737,25 @@ export function LibraryView({
           </section>
         )}
 
-        {seriesList.length === 0 && (
+        {seriesList.length === 0 && isLoadingLibrary && (
+          <section className="space-y-6" aria-label="Loading library">
+            <div className="flex items-center gap-3 text-sm text-[#A1A1AA]">
+              <div className="w-4 h-4 rounded-full border-2 border-[#E11D48] border-t-transparent animate-spin" />
+              <span>Loading your library…</span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-6">
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <div key={idx} className="space-y-3 animate-pulse">
+                  <div className="w-full aspect-[3/4] rounded-md bg-[#18181B] border border-white/[0.06]" />
+                  <div className="h-3.5 w-3/4 rounded bg-[#18181B]" />
+                  <div className="h-2.5 w-1/2 rounded bg-[#18181B]" />
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {seriesList.length === 0 && !isLoadingLibrary && (
           <section className="rounded-xl border border-dashed border-white/[0.16] bg-[#141417]/70 p-8 sm:p-10 text-center space-y-5">
             <div className="w-12 h-12 rounded-lg bg-[#E11D48]/15 border border-[#E11D48]/30 flex items-center justify-center mx-auto">
               <BookOpen className="w-6 h-6 text-[#E11D48]" aria-hidden="true" />
@@ -1109,6 +1157,8 @@ export function LibraryView({
                         src={series.coverUrl}
                         alt={`${series.title} cover`}
                         referrerPolicy="no-referrer"
+                        loading="lazy"
+                        decoding="async"
                         draggable={false}
                         className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                       />
@@ -1722,12 +1772,18 @@ export function LibraryView({
                   const isCurrent = activeProgress?.chapterId === chapter.id;
                   const isCompleted = activeProgress?.completedChapterIds?.includes(chapter.id);
                   const isNovelCh = chapter.contentType === 'novel';
+                  const comicPageCount =
+                    chapter.pages.length > 0
+                      ? chapter.pages.length
+                      : (chapter.estimatedPages ?? 0);
                   const totalUnits = isNovelCh
                     ? chapter.blocks?.length ?? 1
-                    : chapter.pages.length;
+                    : Math.max(1, comicPageCount);
                   const estMinutes = isNovelCh
                     ? Math.max(1, Math.round((chapter.wordCount ?? 0) / 230))
-                    : Math.max(1, Math.round(chapter.pages.length * 0.6));
+                    : comicPageCount > 0
+                      ? Math.max(1, Math.round(comicPageCount * 0.6))
+                      : 0;
                   const statusLabel = isCompleted
                     ? 'Completed'
                     : isCurrent
@@ -1856,10 +1912,14 @@ export function LibraryView({
                                     ).toLocaleString()}w · ~${estimateNovelPages(
                                       chapter.wordCount ?? 0
                                     )} pp`
-                                  : `${chapter.subtitle ? ' · ' : ''}${chapter.pages.length} ${
-                                      chapter.pages.length === 1 ? 'page' : 'pages'
-                                    }`}
-                                {` · ~${estMinutes} min`}
+                                  : comicPageCount > 0
+                                    ? `${chapter.subtitle ? ' · ' : ''}${comicPageCount} ${
+                                        comicPageCount === 1 ? 'page' : 'pages'
+                                      }`
+                                    : chapter.watchSource
+                                      ? `${chapter.subtitle ? ' · ' : ''}On disk`
+                                      : `${chapter.subtitle ? ' · ' : ''}0 pages`}
+                                {estMinutes > 0 ? ` · ~${estMinutes} min` : ''}
                               </p>
                             </div>
                           </div>

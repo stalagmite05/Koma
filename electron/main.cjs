@@ -71,19 +71,32 @@ function saveWindowState(win) {
   }
 }
 
+function normalizePathForCompare(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function dedupeWatchFolders(folders) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of folders) {
+    if (typeof raw !== 'string' || raw.trim().length === 0) continue;
+    const resolved = path.resolve(raw);
+    const key = normalizePathForCompare(resolved);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(resolved);
+  }
+  return out;
+}
+
 function readWatchFolders() {
   try {
     const file = path.join(app.getPath('userData'), WATCH_FILE);
     if (!fs.existsSync(file)) return [];
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!Array.isArray(parsed)) return [];
-    return Array.from(
-      new Set(
-        parsed
-          .filter((p) => typeof p === 'string' && p.trim().length > 0)
-          .map((p) => path.resolve(p))
-      )
-    );
+    return dedupeWatchFolders(parsed);
   } catch {
     return [];
   }
@@ -92,7 +105,7 @@ function readWatchFolders() {
 function saveWatchFolders(folders) {
   try {
     const file = path.join(app.getPath('userData'), WATCH_FILE);
-    const unique = Array.from(new Set(folders.map((p) => path.resolve(p))));
+    const unique = dedupeWatchFolders(folders);
     fs.writeFileSync(file, JSON.stringify(unique, null, 2), 'utf8');
     return unique;
   } catch {
@@ -140,16 +153,17 @@ const SKIPPED_WATCH_DIRS = new Set([
 const SKIPPED_HIDDEN_RE = /^\.(git|svn|hg|vscode|idea|DS_Store|Trash|stfolder|stversions|sync|thumbnails|_)/i;
 const MAX_WATCH_FILES = 100000;
 
-function walkWatchedFolder(rootDir) {
+async function walkWatchedFolder(rootDir) {
   const resolvedRoot = path.resolve(rootDir);
   if (!fs.existsSync(resolvedRoot)) return [];
   const results = [];
+  let scannedCount = 0;
 
-  function walk(dir, depth) {
+  async function walk(dir, depth) {
     if (depth > 8 || results.length >= MAX_WATCH_FILES) return;
     let entries;
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -166,7 +180,7 @@ function walkWatchedFolder(rootDir) {
       }
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        walk(fullPath, depth + 1);
+        await walk(fullPath, depth + 1);
         continue;
       }
       if (!entry.isFile()) continue;
@@ -180,12 +194,13 @@ function walkWatchedFolder(rootDir) {
 
       let stat;
       try {
-        stat = fs.statSync(fullPath);
+        stat = await fs.promises.stat(fullPath);
       } catch {
         continue;
       }
       if (!stat || stat.size <= 0) continue;
-      if (!isFileReadableNow(fullPath)) continue;
+      // Only test exclusive file locks on files modified within the last 4 seconds
+      if (Date.now() - stat.mtimeMs < 4000 && !isFileReadableNow(fullPath)) continue;
 
       const relPath = path.relative(resolvedRoot, fullPath);
       const relParts = relPath.split(path.sep).filter(Boolean);
@@ -250,10 +265,15 @@ function walkWatchedFolder(rootDir) {
         chapterGroupKey: isImage && !isCoverImage ? `${seriesKey}::img::${parentRelDir}` : undefined,
         chapterName: isImage ? imgChapterName : archiveChapterName,
       });
+
+      scannedCount += 1;
+      if (scannedCount % 150 === 0) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
     }
   }
 
-  walk(resolvedRoot, 0);
+  await walk(resolvedRoot, 0);
   return results;
 }
 
@@ -304,13 +324,12 @@ function syncFolderWatchers() {
   }
 }
 
-function isPathInside(targetPath, parentDir) {
-  const resolvedTarget = path.resolve(targetPath);
-  const resolvedParent = path.resolve(parentDir);
-  return (
-    resolvedTarget === resolvedParent ||
-    resolvedTarget.startsWith(resolvedParent + path.sep)
-  );
+function isPathInside(targetPath, parentDir, allowEqual = true) {
+  const normalizedTarget = normalizePathForCompare(targetPath);
+  const normalizedParent = normalizePathForCompare(parentDir);
+  const rel = path.relative(normalizedParent, normalizedTarget);
+  if (rel === '') return allowEqual;
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 function registerAppProtocol() {
@@ -466,16 +485,19 @@ function registerIpcHandlers() {
   });
   ipcMain.handle('koma:remove-watch-folder', (_event, folderPath) => {
     if (typeof folderPath !== 'string') return readWatchFolders();
-    const target = path.resolve(folderPath);
-    const updated = saveWatchFolders(readWatchFolders().filter((p) => path.resolve(p) !== target));
+    const target = normalizePathForCompare(folderPath);
+    const updated = saveWatchFolders(
+      readWatchFolders().filter((p) => normalizePathForCompare(p) !== target)
+    );
     syncFolderWatchers();
     return updated;
   });
-  ipcMain.handle('koma:scan-watch-folders', () => {
+  ipcMain.handle('koma:scan-watch-folders', async () => {
     const folders = readWatchFolders();
     const files = [];
     for (const dir of folders) {
-      files.push(...walkWatchedFolder(dir));
+      const found = await walkWatchedFolder(dir);
+      files.push(...found);
     }
     return { folders, files };
   });
@@ -485,10 +507,7 @@ function registerIpcHandlers() {
     }
     const folders = readWatchFolders();
     const resolved = path.resolve(filePath);
-    const allowed = folders.some((root) => {
-      const resolvedRoot = path.resolve(root);
-      return resolved.startsWith(resolvedRoot + path.sep);
-    });
+    const allowed = folders.some((root) => isPathInside(resolved, root, false));
     if (!allowed) {
       throw new Error('File is outside watched manga folders');
     }
@@ -583,6 +602,24 @@ function createMainWindow() {
     mainWindow.loadURL('app://koma/index.html');
   }
 }
+
+process.on('uncaughtException', (err) => {
+  try {
+    const logPath = path.join(app.getPath('userData'), 'crash.log');
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] uncaughtException: ${err?.stack || err}\n`);
+  } catch {
+    // Ignore log write failure
+  }
+});
+
+process.on('unhandledRejection', (reason) => {
+  try {
+    const logPath = path.join(app.getPath('userData'), 'crash.log');
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] unhandledRejection: ${reason}\n`);
+  } catch {
+    // Ignore log write failure
+  }
+});
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 

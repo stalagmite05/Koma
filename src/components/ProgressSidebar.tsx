@@ -203,7 +203,11 @@ export function ProgressSidebar({
                 ? ch.wordCount
                   ? `~${estimateNovelPages(ch.wordCount)} pp`
                   : `${ch.blocks?.length ?? 0} blocks`
-                : `${ch.pages.length} pp`;
+                : ch.pages.length > 0
+                  ? `${ch.pages.length} pp`
+                  : ch.estimatedPages
+                    ? `${ch.estimatedPages} pp`
+                    : 'On disk';
 
               return (
                 <button

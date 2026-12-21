@@ -155,6 +155,26 @@ export type NovelBlock =
       caption?: string;
     };
 
+export interface WatchedChapterFileRef {
+  rootDir: string;
+  fullPath: string;
+  relativePath: string;
+  name: string;
+  size: number;
+  mtimeMs: number;
+  seriesKey: string;
+  seriesTitle: string;
+  isImage: boolean;
+  isCoverImage?: boolean;
+  chapterGroupKey?: string;
+  chapterName: string;
+}
+
+export interface WatchChapterSource {
+  files: WatchedChapterFileRef[];
+  stampNestedName?: boolean;
+}
+
 export interface Chapter {
   id: string;
   name: string;
@@ -166,6 +186,9 @@ export interface Chapter {
   wordCount?: number;
   illustrationCount?: number;
   sourceType: 'sample' | 'cbz' | 'cbr' | 'pdf' | 'folder' | 'epub' | 'text';
+  watchSource?: WatchChapterSource;
+  estimatedPages?: number;
+  hasPersistedMedia?: boolean;
 }
 
 export interface Series {

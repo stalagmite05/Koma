@@ -42,18 +42,137 @@ export function stripExtension(filename: string): string {
   return dot > 0 ? base.slice(0, dot) : base;
 }
 
-function measureImageDimensions(url: string): Promise<{ width: number; height: number }> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      resolve({
-        width: Math.max(1, img.naturalWidth || 900),
-        height: Math.max(1, img.naturalHeight || 1280),
-      });
-    };
-    img.onerror = () => resolve({ width: 900, height: 1280 });
-    img.src = url;
-  });
+function parseDimensionsFromHeader(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at offsets 16..23
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = view.getUint32(16, false);
+    const height = view.getUint32(20, false);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // GIF: GIF87a / GIF89a, width/height at offsets 6..9 (little-endian)
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = view.getUint16(6, true);
+    const height = view.getUint16(8, true);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // BMP: 'BM', width/height at 18..25
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d && bytes.length >= 26) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = Math.abs(view.getInt32(18, true));
+    const height = Math.abs(view.getInt32(22, true));
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // WEBP: RIFF....WEBP
+  if (
+    bytes.length >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (chunk === 'VP8X') {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === 'VP8L' && bytes.length >= 25) {
+      const b0 = bytes[21];
+      const b1 = bytes[22];
+      const b2 = bytes[23];
+      const b3 = bytes[24];
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = view.getUint16(26, true) & 0x3fff;
+      const height = view.getUint16(28, true) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+
+  // JPEG: FF D8 ... scan SOF markers
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = bytes[offset + 1];
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x00 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2;
+        continue;
+      }
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const height = view.getUint16(offset + 5, false);
+        const width = view.getUint16(offset + 7, false);
+        if (width > 0 && height > 0) return { width, height };
+        break;
+      }
+      const segLen = (bytes[offset + 2] << 8) | bytes[offset + 3];
+      if (segLen < 2) break;
+      offset += 2 + segLen;
+    }
+  }
+
+  return null;
+}
+
+export async function measureImageBlobDimensions(
+  blob: Blob,
+  objectUrl?: string
+): Promise<{ width: number; height: number }> {
+  try {
+    const slice = blob.slice(0, Math.min(blob.size, 65536));
+    const buf = await slice.arrayBuffer();
+    const parsed = parseDimensionsFromHeader(new Uint8Array(buf));
+    if (parsed) return parsed;
+  } catch {
+    // Fallback to DOM probe below
+  }
+
+  const tempUrl = objectUrl ?? URL.createObjectURL(blob);
+  try {
+    return await new Promise((resolve) => {
+      const img = new Image();
+      const finish = (w: number, h: number) => {
+        img.onload = null;
+        img.onerror = null;
+        img.src = '';
+        resolve({ width: w, height: h });
+      };
+      img.onload = () => finish(Math.max(1, img.naturalWidth || 900), Math.max(1, img.naturalHeight || 1280));
+      img.onerror = () => finish(900, 1280);
+      img.src = tempUrl;
+    });
+  } finally {
+    if (!objectUrl) {
+      URL.revokeObjectURL(tempUrl);
+    }
+  }
 }
 
 function mimeFromName(name: string): string {
@@ -64,6 +183,30 @@ function mimeFromName(name: string): string {
   if (lower.endsWith('.bmp')) return 'image/bmp';
   if (lower.endsWith('.avif')) return 'image/avif';
   return 'image/jpeg';
+}
+
+export async function peekZipCoverAndMeta(
+  file: File
+): Promise<{ coverBlob?: Blob; comicInfo?: ParsedComicInfo }> {
+  const zip = await JSZip.loadAsync(file);
+  let comicInfo: ParsedComicInfo | undefined;
+  const xmlName = Object.keys(zip.files).find(
+    (n) => !zip.files[n].dir && isComicInfoFilename(n)
+  );
+  if (xmlName) {
+    const xmlText = await zip.files[xmlName].async('string');
+    comicInfo = parseComicInfoXml(xmlText) ?? undefined;
+  }
+  const entryNames = Object.keys(zip.files)
+    .filter((name) => !zip.files[name].dir && isImageFilename(name))
+    .sort(naturalCompare);
+  let coverBlob: Blob | undefined;
+  if (entryNames.length > 0) {
+    const first = entryNames[0];
+    const rawBytes = await zip.files[first].async('blob');
+    coverBlob = new Blob([rawBytes], { type: mimeFromName(first) });
+  }
+  return { coverBlob, comicInfo };
 }
 
 export interface ParsedImportResult {
@@ -143,7 +286,7 @@ export async function importLocalFiles(
         const typedBlob = new Blob([rawBytes], { type: mimeFromName(entryName) });
         const url = URL.createObjectURL(typedBlob);
         objectUrls.push(url);
-        const dims = await measureImageDimensions(url);
+        const dims = await measureImageBlobDimensions(typedBlob, url);
         const shortName = entryName.split('/').pop() || entryName;
         pages.push({
           id: `${file.name}-p-${pIdx}`,
@@ -203,7 +346,7 @@ export async function importLocalFiles(
         const imgFile = bucket[pIdx];
         const url = URL.createObjectURL(imgFile);
         objectUrls.push(url);
-        const dims = await measureImageDimensions(url);
+        const dims = await measureImageBlobDimensions(imgFile, url);
         pages.push({
           id: nextUniqueId(`img-${cIdx}-${pIdx}`),
           name: imgFile.name,
