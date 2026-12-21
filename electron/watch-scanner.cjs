@@ -250,6 +250,16 @@ async function runScan(payload) {
 }
 
 if (process.parentPort) {
+  process.on('uncaughtException', (err) => {
+    send({ type: 'error', message: err?.message || String(err), stack: err?.stack || '' });
+  });
+  process.on('unhandledRejection', (reason) => {
+    send({
+      type: 'error',
+      message: reason instanceof Error ? reason.message : String(reason),
+      stack: reason instanceof Error ? reason.stack || '' : '',
+    });
+  });
   process.parentPort.on('message', (event) => {
     const msg = event?.data;
     if (!msg || msg.type !== 'scan') return;
