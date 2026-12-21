@@ -3,8 +3,11 @@ import {
   BookOpen,
   Database,
   Download,
+  FolderOpen,
+  HardDrive,
   Image as ImageIcon,
   Keyboard,
+  RefreshCw,
   RotateCcw,
   Settings,
   SlidersHorizontal,
@@ -12,6 +15,15 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import {
+  DesktopUpdateStatus,
+  checkForDesktopUpdates,
+  getDesktopStoragePath,
+  getDesktopVersion,
+  installDesktopUpdate,
+  isDesktopApp,
+  openDesktopStorageFolder,
+} from '../utils/desktopBridge';
 import {
   ComicLayoutMode,
   DEFAULT_KEYBINDS,
@@ -40,8 +52,10 @@ interface SettingsModalProps {
   onUpdateGoals: (goals: ReadingGoals) => void;
   onUpdateKeybind: (action: KeybindAction, key: string) => void;
   onResetKeybinds: () => void;
+  desktopUpdateStatus?: DesktopUpdateStatus;
   onExportBackup: () => void;
   onImportBackup: (file: File) => void;
+  onOpenStorageExplorer: () => void;
   onResetStats: () => void;
   onClearBookmarksAndHighlights: () => void;
   onResetAllProgress: () => void;
@@ -177,8 +191,10 @@ export function SettingsModal({
   onUpdateGoals,
   onUpdateKeybind,
   onResetKeybinds,
+  desktopUpdateStatus,
   onExportBackup,
   onImportBackup,
+  onOpenStorageExplorer,
   onResetStats,
   onClearBookmarksAndHighlights,
   onResetAllProgress,
@@ -190,7 +206,25 @@ export function SettingsModal({
     null | 'settings' | 'stats' | 'bookmarks' | 'progress'
   >(null);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [desktopVersion, setDesktopVersion] = useState<string | null>(null);
+  const [desktopPath, setDesktopPath] = useState<string | null>(null);
+  const [updateCheckMsg, setUpdateCheckMsg] = useState<string | null>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
+  const inDesktop = isDesktopApp();
+
+  useEffect(() => {
+    if (!inDesktop) return;
+    let active = true;
+    void getDesktopVersion().then((v) => {
+      if (active) setDesktopVersion(v);
+    });
+    void getDesktopStoragePath().then((p) => {
+      if (active) setDesktopPath(p);
+    });
+    return () => {
+      active = false;
+    };
+  }, [inDesktop]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
@@ -676,6 +710,101 @@ export function SettingsModal({
             {tab === 'data' && (
               <div className="space-y-6">
                 <section className="space-y-3">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[#71717A]">
+                    Manga Files &amp; Desktop Updates
+                  </h3>
+                  <div className="rounded-md bg-[#0C0C0E] border border-white/[0.08] p-3.5 space-y-3">
+                    {inDesktop && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-white/[0.07]">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-[#F4F4F5]">
+                            Koma Desktop {desktopVersion ? `v${desktopVersion}` : ''}
+                          </p>
+                          <p className="text-xs text-[#71717A] truncate">
+                            {desktopUpdateStatus?.state === 'checking'
+                              ? 'Checking GitHub Releases for updates…'
+                              : desktopUpdateStatus?.state === 'downloading'
+                                ? `Downloading update (${desktopUpdateStatus.percent}%)…`
+                                : desktopUpdateStatus?.state === 'downloaded'
+                                  ? `Update v${desktopUpdateStatus.version ?? ''} ready to install`
+                                  : desktopUpdateStatus?.state === 'up-to-date'
+                                    ? 'You are on the latest version'
+                                    : desktopUpdateStatus?.state === 'error'
+                                      ? desktopUpdateStatus.message
+                                      : updateCheckMsg || 'Checks GitHub Releases automatically on startup'}
+                          </p>
+                        </div>
+                        {desktopUpdateStatus?.state === 'downloaded' ? (
+                          <button
+                            type="button"
+                            onClick={() => void installDesktopUpdate()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#E11D48] hover:bg-[#BE123C] rounded-md cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Restart &amp; Update</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={desktopUpdateStatus?.state === 'checking' || desktopUpdateStatus?.state === 'downloading'}
+                            onClick={async () => {
+                              setUpdateCheckMsg(null);
+                              const res = await checkForDesktopUpdates();
+                              if (!res.started && res.reason) {
+                                setUpdateCheckMsg(res.reason);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#D4D4D8] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md cursor-pointer disabled:opacity-60"
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${
+                                desktopUpdateStatus?.state === 'checking' ? 'animate-spin text-[#E11D48]' : ''
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <span>Check for Updates</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-[#D4D4D8]">
+                          {inDesktop && desktopPath ? desktopPath : 'Explore stored manga archives & chapters'}
+                        </p>
+                        <p className="text-[11px] text-[#71717A]">
+                          Inspect stored sizes, export chapters as .cbz/.txt, or remove series
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {inDesktop && (
+                          <button
+                            type="button"
+                            onClick={() => void openDesktopStorageFolder()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#F4F4F5] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md cursor-pointer"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />
+                            <span>Open PC Folder</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenStorageExplorer();
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#F4F4F5] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md cursor-pointer"
+                        >
+                          <HardDrive className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />
+                          <span>Explore Files</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="space-y-3 border-t border-white/[0.08] pt-5">
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-[#71717A]">
                     Backup &amp; Restore
                   </h3>

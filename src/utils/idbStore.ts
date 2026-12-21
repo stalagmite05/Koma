@@ -272,8 +272,9 @@ export async function removePersistedLocalSeries(seriesId: string): Promise<void
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_SERIES, 'readwrite');
+      const tx = db.transaction([STORE_SERIES, STORE_COVERS], 'readwrite');
       tx.objectStore(STORE_SERIES).delete(seriesId);
+      tx.objectStore(STORE_COVERS).delete(seriesId);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -281,6 +282,70 @@ export async function removePersistedLocalSeries(seriesId: string): Promise<void
   } catch {
     // Ignore errors
   }
+}
+
+export async function getStoredSeriesSizeMap(): Promise<{
+  seriesBytes: Map<string, number>;
+  chapterBytes: Map<string, number>;
+  totalBytes: number;
+}> {
+  const seriesBytes = new Map<string, number>();
+  const chapterBytes = new Map<string, number>();
+  let totalBytes = 0;
+
+  try {
+    const db = await openDb();
+    const [records, coverRows] = await Promise.all([
+      new Promise<StoredSeriesRecord[]>((resolve, reject) => {
+        const tx = db.transaction(STORE_SERIES, 'readonly');
+        const req = tx.objectStore(STORE_SERIES).getAll();
+        req.onsuccess = () => resolve((req.result as StoredSeriesRecord[]) ?? []);
+        req.onerror = () => reject(req.error);
+      }),
+      new Promise<{ seriesId: string; blob: Blob }[]>((resolve, reject) => {
+        const tx = db.transaction(STORE_COVERS, 'readonly');
+        const req = tx.objectStore(STORE_COVERS).getAll();
+        req.onsuccess = () => resolve((req.result as { seriesId: string; blob: Blob }[]) ?? []);
+        req.onerror = () => reject(req.error);
+      }),
+    ]);
+    db.close();
+
+    for (const rec of records) {
+      let sBytes = rec.coverBlob?.size ?? 0;
+      for (const ch of rec.chapters) {
+        let chBytes = 0;
+        for (const p of ch.pages) {
+          chBytes += p.blob?.size ?? 0;
+        }
+        if (ch.blocks) {
+          for (const b of ch.blocks) {
+            if (b.type === 'image') {
+              chBytes += b.blob?.size ?? 0;
+            } else if (b.type === 'heading') {
+              chBytes += b.text.length;
+            } else if (b.type === 'paragraph' || b.type === 'blockquote') {
+              for (const r of b.runs) chBytes += r.text.length;
+            }
+          }
+        }
+        chapterBytes.set(`${rec.id}:${ch.id}`, chBytes);
+        sBytes += chBytes;
+      }
+      seriesBytes.set(rec.id, sBytes);
+      totalBytes += sBytes;
+    }
+
+    for (const row of coverRows) {
+      const sz = row.blob?.size ?? 0;
+      seriesBytes.set(row.seriesId, (seriesBytes.get(row.seriesId) ?? 0) + sz);
+      totalBytes += sz;
+    }
+  } catch {
+    // Ignore errors
+  }
+
+  return { seriesBytes, chapterBytes, totalBytes };
 }
 
 export async function persistCustomCover(seriesId: string, blob: Blob): Promise<void> {

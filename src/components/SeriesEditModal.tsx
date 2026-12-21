@@ -7,6 +7,7 @@ import {
   Loader2,
   RotateCcw,
   Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -38,6 +39,7 @@ interface SeriesEditModalProps {
   onReplaceCover: (seriesId: string, file: File) => void;
   onAppendChapters: (seriesId: string, files: FileList) => void;
   onResetProgress: (seriesId: string) => void;
+  onDeleteSeries: (seriesId: string) => void;
   onClose: () => void;
 }
 
@@ -49,6 +51,7 @@ export function SeriesEditModal({
   onReplaceCover,
   onAppendChapters,
   onResetProgress,
+  onDeleteSeries,
   onClose,
 }: SeriesEditModalProps) {
   const [title, setTitle] = useState(series.title);
@@ -63,6 +66,7 @@ export function SeriesEditModal({
   const [favorite, setFavorite] = useState(Boolean(meta.favorite));
   const [rating, setRating] = useState<number>(meta.rating ?? 0);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [pullingAniList, setPullingAniList] = useState(false);
   const [pullStatus, setPullStatus] = useState<string | null>(null);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
@@ -471,11 +475,49 @@ export function SeriesEditModal({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setConfirmReset(true)}
+                  onClick={() => {
+                    setConfirmReset(true);
+                    setConfirmDelete(false);
+                  }}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-white transition-colors cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Reset progress</span>
+                </button>
+              )}
+
+              {confirmDelete ? (
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDeleteSeries(series.id);
+                      onClose();
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#E11D48] hover:bg-[#BE123C] rounded-md transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Confirm delete</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="px-2 py-1.5 text-xs text-[#A1A1AA] hover:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDelete(true);
+                    setConfirmReset(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#FDA4AF] transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Delete series</span>
                 </button>
               )}
             </div>

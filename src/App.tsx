@@ -16,9 +16,13 @@ import { SeriesOverviewModal } from './components/SeriesOverviewModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { StatsView } from './components/StatsView';
+import { StorageExplorerModal } from './components/StorageExplorerModal';
 import { TopBar } from './components/TopBar';
-import { SAMPLE_NOVEL_SERIES } from './data/sampleNovel';
-import { SAMPLE_SERIES } from './data/sampleSeries';
+import {
+  DesktopUpdateStatus,
+  installDesktopUpdate,
+  subscribeDesktopUpdateStatus,
+} from './utils/desktopBridge';
 import {
   ActiveView,
   Bookmark,
@@ -117,10 +121,7 @@ function applySeriesMeta(series: Series, meta?: SeriesMeta): Series {
 
 export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>(ActiveView.Library);
-  const [seriesList, setSeriesList] = useState<Series[]>([
-    ...SAMPLE_SERIES,
-    SAMPLE_NOVEL_SERIES,
-  ]);
+  const [seriesList, setSeriesList] = useState<Series[]>([]);
   const [progressMap, setProgressMap] = useState<ProgressMap>(() => loadProgressMap());
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(() => loadBookmarks());
   const [highlights, setHighlights] = useState<Highlight[]>(() => loadHighlights());
@@ -135,12 +136,15 @@ export default function App() {
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showStorageExplorer, setShowStorageExplorer] = useState(false);
   const [showAniListUserImport, setShowAniListUserImport] = useState(false);
   const [isZenMode, setIsZenMode] = useState(false);
+  const [desktopUpdateStatus, setDesktopUpdateStatus] = useState<DesktopUpdateStatus>({ state: 'idle' });
+  const [dismissedUpdateBanner, setDismissedUpdateBanner] = useState(false);
 
   const [readerTarget, setReaderTarget] = useState<ReaderTarget>({
-    seriesId: SAMPLE_SERIES[0].id,
-    chapterId: SAMPLE_SERIES[0].chapters[0].id,
+    seriesId: '',
+    chapterId: '',
     pageIndex: 0,
     pageRatio: 0,
     jumpNonce: 0,
@@ -192,12 +196,36 @@ export default function App() {
             customCovers.has(s.id) ? { ...s, coverUrl: customCovers.get(s.id)! } : s
           );
         });
+        const firstReadable = savedLocal.find((s) => s.chapters.length > 0);
+        if (firstReadable) {
+          setReaderTarget((prev) =>
+            prev.seriesId
+              ? prev
+              : {
+                  seriesId: firstReadable.id,
+                  chapterId: firstReadable.chapters[0].id,
+                  pageIndex: 0,
+                  pageRatio: 0,
+                  jumpNonce: prev.jumpNonce,
+                }
+          );
+        }
       }
     })();
 
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  // Listen to Electron desktop auto-update status when packaged as .exe
+  useEffect(() => {
+    return subscribeDesktopUpdateStatus((status) => {
+      setDesktopUpdateStatus(status);
+      if (status.state === 'downloaded') {
+        setDismissedUpdateBanner(false);
+      }
+    });
   }, []);
 
   // Revoke Object URLs on unmount
@@ -1234,27 +1262,71 @@ export default function App() {
     [parseFilesToResult, seriesList, seriesMetaMap, showToast]
   );
 
-  const handleRemoveLocalSeries = useCallback(
+  const handleDeleteSeries = useCallback(
     (seriesId: string) => {
+      const target = seriesList.find((s) => s.id === seriesId);
+      const remaining = seriesList.filter((s) => s.id !== seriesId);
+
       const urls = localObjectUrlsRef.current.get(seriesId);
       if (urls) {
         urls.forEach((u) => URL.revokeObjectURL(u));
         localObjectUrlsRef.current.delete(seriesId);
       }
-      setSeriesList((prev) => prev.filter((s) => s.id !== seriesId));
+      const coverUrl = customCoverUrlsRef.current.get(seriesId);
+      if (coverUrl) {
+        URL.revokeObjectURL(coverUrl);
+        customCoverUrlsRef.current.delete(seriesId);
+      }
+
+      setSeriesList(remaining);
       void removePersistedLocalSeries(seriesId);
+
+      setProgressMap((prev) => {
+        if (!(seriesId in prev)) return prev;
+        const next = { ...prev };
+        delete next[seriesId];
+        saveProgressMap(next);
+        return next;
+      });
+      setSeriesMetaMap((prev) => {
+        if (!(seriesId in prev)) return prev;
+        const next = { ...prev };
+        delete next[seriesId];
+        return next;
+      });
+      setBookmarks((prev) => prev.filter((b) => b.seriesId !== seriesId));
+      setHighlights((prev) => prev.filter((h) => h.seriesId !== seriesId));
+      setGlossary((prev) => prev.filter((g) => g.seriesId !== seriesId));
+
+      if (overviewSeriesId === seriesId) setOverviewSeriesId(null);
+      if (editingSeriesId === seriesId) setEditingSeriesId(null);
+      if (trackingSeriesId === seriesId) setTrackingSeriesId(null);
+
       if (readerTarget.seriesId === seriesId) {
+        const nextReadable = remaining.find((s) => s.chapters.length > 0);
         setReaderTarget((prev) => ({
-          seriesId: SAMPLE_SERIES[0].id,
-          chapterId: SAMPLE_SERIES[0].chapters[0].id,
+          seriesId: nextReadable?.id ?? '',
+          chapterId: nextReadable?.chapters[0]?.id ?? '',
           pageIndex: 0,
           pageRatio: 0,
           jumpNonce: prev.jumpNonce + 1,
         }));
+        if (activeView === ActiveView.Reader) {
+          setActiveView(ActiveView.Library);
+        }
       }
-      showToast('Removed local series from shelf');
+
+      showToast(target ? `Deleted "${target.title}"` : 'Series deleted');
     },
-    [readerTarget.seriesId, showToast]
+    [
+      activeView,
+      editingSeriesId,
+      overviewSeriesId,
+      readerTarget.seriesId,
+      seriesList,
+      showToast,
+      trackingSeriesId,
+    ]
   );
 
   const handleExportBackup = useCallback(() => {
@@ -1566,7 +1638,9 @@ export default function App() {
           onPickFiles={() => fileInputRef.current?.click()}
           onPickFolder={() => folderInputRef.current?.click()}
           onDropFiles={(files) => processImportedFiles(files)}
-          onRemoveLocalSeries={handleRemoveLocalSeries}
+          onDeleteSeries={handleDeleteSeries}
+          onOpenStorageExplorer={() => setShowStorageExplorer(true)}
+          onOpenBrowse={() => setActiveView(ActiveView.Browse)}
           onExportBackup={handleExportBackup}
           onImportBackup={handleImportBackup}
           isImporting={isImporting}
@@ -1688,6 +1762,7 @@ export default function App() {
           onReplaceCover={handleReplaceCover}
           onAppendChapters={handleAppendChapters}
           onResetProgress={handleResetSeriesProgress}
+          onDeleteSeries={handleDeleteSeries}
           onClose={() => setEditingSeriesId(null)}
         />
       )}
@@ -1712,6 +1787,7 @@ export default function App() {
             onSetAllChaptersRead={handleSetAllChaptersRead}
             onRenameChapter={handleRenameChapter}
             onDeleteChapter={handleDeleteChapter}
+            onDeleteSeries={handleDeleteSeries}
             onClose={() => setOverviewSeriesId(null)}
           />
         );
@@ -1734,6 +1810,17 @@ export default function App() {
           seriesMetaMap={seriesMetaMap}
           onImportEntries={handleImportAniListUserEntries}
           onClose={() => setShowAniListUserImport(false)}
+        />
+      )}
+
+      {showStorageExplorer && (
+        <StorageExplorerModal
+          seriesList={orderedSeriesList}
+          onOpenChapter={(seriesId, chapterId) => handleOpenChapter(seriesId, chapterId, 0, 0)}
+          onDeleteSeries={handleDeleteSeries}
+          onPickFiles={() => fileInputRef.current?.click()}
+          onPickFolder={() => folderInputRef.current?.click()}
+          onClose={() => setShowStorageExplorer(false)}
         />
       )}
 
@@ -1765,8 +1852,10 @@ export default function App() {
             setKeybinds({ ...DEFAULT_KEYBINDS });
             showToast('Shortcuts reset to defaults');
           }}
+          desktopUpdateStatus={desktopUpdateStatus}
           onExportBackup={handleExportBackup}
           onImportBackup={handleImportBackup}
+          onOpenStorageExplorer={() => setShowStorageExplorer(true)}
           onResetStats={() => {
             setStats({
               ...EMPTY_READING_STATS,
@@ -1789,6 +1878,36 @@ export default function App() {
       )}
 
       <OfflineIndicator />
+
+      {desktopUpdateStatus.state === 'downloaded' && !dismissedUpdateBanner && (
+        <div
+          role="status"
+          className="fixed bottom-4 right-4 z-50 flex items-center gap-3 rounded-lg bg-[#141417] border border-[#E11D48]/50 px-4 py-3 text-xs text-[#F4F4F5] shadow-2xl"
+        >
+          <div>
+            <p className="font-semibold text-white">
+              Update {desktopUpdateStatus.version ? `v${desktopUpdateStatus.version}` : ''} ready
+            </p>
+            <p className="text-[11px] text-[#A1A1AA]">
+              Restart Koma to apply the latest update automatically.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void installDesktopUpdate()}
+            className="px-3 py-1.5 rounded-md bg-[#E11D48] hover:bg-[#BE123C] text-white font-semibold cursor-pointer whitespace-nowrap"
+          >
+            Restart &amp; Update
+          </button>
+          <button
+            type="button"
+            onClick={() => setDismissedUpdateBanner(true)}
+            className="px-2 py-1 text-[#A1A1AA] hover:text-white cursor-pointer"
+          >
+            Later
+          </button>
+        </div>
+      )}
 
       {toast && (
         <div

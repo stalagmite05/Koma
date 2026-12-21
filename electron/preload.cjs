@@ -1,6 +1,17 @@
-const { contextBridge } = require('electron');
+const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('komaDesktop', {
   isDesktopApp: true,
   platform: process.platform,
+  getAppVersion: () => ipcRenderer.invoke('koma:get-version'),
+  getStoragePath: () => ipcRenderer.invoke('koma:get-storage-path'),
+  openStorageFolder: () => ipcRenderer.invoke('koma:open-storage-folder'),
+  checkForAppUpdates: () => ipcRenderer.invoke('koma:check-updates'),
+  installAppUpdate: () => ipcRenderer.invoke('koma:install-update'),
+  onAppUpdateStatus: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('koma:update-status', listener);
+    return () => ipcRenderer.removeListener('koma:update-status', listener);
+  },
 });

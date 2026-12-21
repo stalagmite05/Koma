@@ -25,8 +25,6 @@ import {
   Upload,
   UserPlus,
 } from 'lucide-react';
-import { downloadSampleEpub } from '../data/sampleNovel';
-import { downloadSampleCbz } from '../data/sampleSeries';
 import {
   Bookmark,
   LibrarySortMode,
@@ -66,7 +64,9 @@ interface LibraryViewProps {
   onPickFiles: () => void;
   onPickFolder: () => void;
   onDropFiles: (files: FileList) => void;
-  onRemoveLocalSeries: (seriesId: string) => void;
+  onDeleteSeries: (seriesId: string) => void;
+  onOpenStorageExplorer: () => void;
+  onOpenBrowse: () => void;
   onExportBackup: () => void;
   onImportBackup: (file: File) => void;
   isImporting: boolean;
@@ -139,7 +139,9 @@ export function LibraryView({
   onPickFiles,
   onPickFolder,
   onDropFiles,
-  onRemoveLocalSeries,
+  onDeleteSeries,
+  onOpenStorageExplorer,
+  onOpenBrowse,
   onExportBackup,
   onImportBackup,
   isImporting,
@@ -148,9 +150,10 @@ export function LibraryView({
   const [isDragging, setIsDragging] = useState(false);
   const [dragTargetSeriesId, setDragTargetSeriesId] = useState<string | null>(null);
   const [isDraggingChapters, setIsDraggingChapters] = useState(false);
-  const [downloadingSample, setDownloadingSample] = useState<'cbz' | 'epub' | null>(null);
   const [mediaFilter, setMediaFilter] = useState<'all' | 'favorites' | 'upNext' | 'comic' | 'novel'>('all');
   const [storageInfo, setStorageInfo] = useState<{ usageBytes: number; quotaBytes: number } | null>(null);
+  const [confirmDeleteCardId, setConfirmDeleteCardId] = useState<string | null>(null);
+  const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !navigator.storage?.estimate) return;
@@ -460,24 +463,6 @@ export function LibraryView({
     }
   };
 
-  const handleDownloadSampleCbz = async () => {
-    try {
-      setDownloadingSample('cbz');
-      await downloadSampleCbz();
-    } finally {
-      setDownloadingSample(null);
-    }
-  };
-
-  const handleDownloadSampleEpub = async () => {
-    try {
-      setDownloadingSample('epub');
-      await downloadSampleEpub();
-    } finally {
-      setDownloadingSample(null);
-    }
-  };
-
   return (
     <main
       className="flex-1 overflow-y-auto koma-scroll"
@@ -668,25 +653,75 @@ export function LibraryView({
 
                   <button
                     type="button"
-                    onClick={handleDownloadSampleCbz}
-                    disabled={downloadingSample !== null}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2.5 text-xs font-medium text-[#A1A1AA] hover:text-white transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                    onClick={onPickFolder}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-[#D4D4D8] bg-[#18181B] hover:bg-[#27272A] border border-white/[0.1] rounded-md transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{downloadingSample === 'cbz' ? 'Packing…' : 'Sample .cbz'}</span>
+                    <FolderOpen className="w-4 h-4" aria-hidden="true" />
+                    <span>Open Folder</span>
                   </button>
 
                   <button
                     type="button"
-                    onClick={handleDownloadSampleEpub}
-                    disabled={downloadingSample !== null}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2.5 text-xs font-medium text-[#A1A1AA] hover:text-white transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                    onClick={onOpenStorageExplorer}
+                    className="inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium text-[#A1A1AA] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{downloadingSample === 'epub' ? 'Packing…' : 'Sample .epub'}</span>
+                    <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Explore Files</span>
                   </button>
                 </div>
               </div>
+            </div>
+          </section>
+        )}
+
+        {seriesList.length === 0 && (
+          <section className="rounded-xl border border-dashed border-white/[0.16] bg-[#141417]/70 p-8 sm:p-10 text-center space-y-5">
+            <div className="w-12 h-12 rounded-lg bg-[#E11D48]/15 border border-[#E11D48]/30 flex items-center justify-center mx-auto">
+              <BookOpen className="w-6 h-6 text-[#E11D48]" aria-hidden="true" />
+            </div>
+            <div className="space-y-2 max-w-lg mx-auto">
+              <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
+                Your Koma Library is Ready
+              </h1>
+              <p className="text-sm text-[#A1A1AA] leading-relaxed">
+                Drop <span className="text-[#F4F4F5]">.cbz</span>, <span className="text-[#F4F4F5]">.cbr</span>,{' '}
+                <span className="text-[#F4F4F5]">.pdf</span>, <span className="text-[#F4F4F5]">.epub</span>, or{' '}
+                <span className="text-[#F4F4F5]">.txt</span> files anywhere here, open a manga folder on your PC, or add series from Browse.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={onPickFiles}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#E11D48] hover:bg-[#BE123C] rounded-md transition-colors cursor-pointer"
+              >
+                <Upload className="w-4 h-4" aria-hidden="true" />
+                <span>Import Manga / Novel</span>
+              </button>
+              <button
+                type="button"
+                onClick={onPickFolder}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-[#F4F4F5] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md transition-colors cursor-pointer"
+              >
+                <FolderOpen className="w-4 h-4" aria-hidden="true" />
+                <span>Open Manga Folder</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenBrowse}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-[#D4D4D8] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md transition-colors cursor-pointer"
+              >
+                <Search className="w-4 h-4 text-[#E11D48]" aria-hidden="true" />
+                <span>Browse AniList</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenUserImport}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-[#D4D4D8] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md transition-colors cursor-pointer"
+              >
+                <UserPlus className="w-4 h-4 text-[#E11D48]" aria-hidden="true" />
+                <span>Import AniList List</span>
+              </button>
             </div>
           </section>
         )}
@@ -798,6 +833,15 @@ export function LibraryView({
               >
                 <UserPlus className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />
                 <span>Import AniList</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenStorageExplorer}
+                title="Browse stored manga files, sizes, and desktop storage folder"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#D4D4D8] bg-[#141417] hover:bg-[#1E1E22] border border-white/[0.09] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <HardDrive className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />
+                <span>Explore Files</span>
               </button>
               <button
                 type="button"
@@ -1106,13 +1150,33 @@ export function LibraryView({
                       >
                         <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
-                      {series.isLocal && (
+                      {confirmDeleteCardId === series.id ? (
+                        <div className="flex items-center gap-1 bg-[#0C0C0E]/95 border border-[#E11D48]/50 rounded-md p-1 shadow-lg">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDeleteSeries(series.id);
+                              setConfirmDeleteCardId(null);
+                            }}
+                            className="px-2 py-1 text-[10px] font-semibold rounded bg-[#E11D48] hover:bg-[#BE123C] text-white cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteCardId(null)}
+                            className="px-1.5 py-1 text-[10px] text-[#A1A1AA] hover:text-white cursor-pointer"
+                          >
+                            No
+                          </button>
+                        </div>
+                      ) : (
                         <button
                           type="button"
-                          onClick={() => onRemoveLocalSeries(series.id)}
-                          title="Remove from shelf"
-                          aria-label={`Remove ${series.title}`}
-                          className="p-2 rounded-md bg-[#0C0C0E]/85 text-[#A1A1AA] hover:text-white hover:bg-[#E11D48] transition-colors cursor-pointer"
+                          onClick={() => setConfirmDeleteCardId(series.id)}
+                          title="Delete series"
+                          aria-label={`Delete ${series.title}`}
+                          className="p-2 rounded-md bg-[#0C0C0E]/85 text-[#A1A1AA] hover:text-white hover:bg-[#E11D48] opacity-0 group-hover:opacity-100 focus:opacity-100 transition-all cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
@@ -1448,6 +1512,37 @@ export function LibraryView({
                 >
                   Edit series details →
                 </button>
+                {confirmDeleteActive ? (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteSeries(activeSeries.id);
+                        setConfirmDeleteActive(false);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-[#E11D48] hover:bg-[#BE123C] rounded-md transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Confirm delete</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteActive(false)}
+                      className="px-2 py-1.5 text-xs text-[#A1A1AA] hover:text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteActive(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-[#FDA4AF] bg-[#141417] hover:bg-[#E11D48]/10 border border-white/[0.09] hover:border-[#E11D48]/40 rounded-md transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Delete series</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1741,15 +1836,23 @@ export function LibraryView({
 
         {/* Offline Storage Usage Meter */}
         <footer className="border-t border-white/[0.08] pt-6 pb-2 flex flex-wrap items-center justify-between gap-4 text-xs text-[#71717A]">
-          <div className="flex items-center gap-2">
-            <HardDrive className="w-3.5 h-3.5 text-[#A1A1AA]" aria-hidden="true" />
-            <span>
-              Offline library:{' '}
-              <span className="font-mono tabular-nums text-[#D4D4D8]">
-                {seriesList.filter((s) => s.isLocal).length} imported{' '}
-                {seriesList.filter((s) => s.isLocal).length === 1 ? 'series' : 'series'}
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2">
+              <HardDrive className="w-3.5 h-3.5 text-[#A1A1AA]" aria-hidden="true" />
+              <span>
+                Offline library:{' '}
+                <span className="font-mono tabular-nums text-[#D4D4D8]">
+                  {seriesList.length} {seriesList.length === 1 ? 'series' : 'series'}
+                </span>
               </span>
-            </span>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenStorageExplorer}
+              className="text-xs font-medium text-[#FDA4AF] hover:text-white transition-colors cursor-pointer"
+            >
+              Explore manga files →
+            </button>
           </div>
           {storageInfo && (
             <div className="flex items-center gap-3 min-w-[200px]">

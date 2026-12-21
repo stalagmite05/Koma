@@ -1,4 +1,5 @@
-const { app, BrowserWindow, Menu, net, protocol, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, net, protocol, shell } = require('electron');
+const { autoUpdater } = require('electron-updater');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -99,6 +100,85 @@ function isSafeExternalUrl(rawUrl) {
 
 let mainWindow = null;
 
+function sendUpdateStatus(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('koma:update-status', payload);
+  }
+}
+
+function setupAutoUpdater() {
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  autoUpdater.on('checking-for-update', () => {
+    sendUpdateStatus({ state: 'checking' });
+  });
+
+  autoUpdater.on('update-available', (info) => {
+    sendUpdateStatus({ state: 'available', version: info?.version });
+  });
+
+  autoUpdater.on('update-not-available', (info) => {
+    sendUpdateStatus({ state: 'up-to-date', version: info?.version });
+  });
+
+  autoUpdater.on('download-progress', (progress) => {
+    sendUpdateStatus({
+      state: 'downloading',
+      percent: Math.round(progress?.percent ?? 0),
+    });
+  });
+
+  autoUpdater.on('update-downloaded', (info) => {
+    sendUpdateStatus({ state: 'downloaded', version: info?.version });
+  });
+
+  autoUpdater.on('error', (err) => {
+    sendUpdateStatus({
+      state: 'error',
+      message: err instanceof Error ? err.message : 'Unable to check for updates',
+    });
+  });
+
+  if (app.isPackaged) {
+    setTimeout(() => {
+      autoUpdater.checkForUpdates().catch(() => {});
+    }, 3500);
+  }
+}
+
+function registerIpcHandlers() {
+  ipcMain.handle('koma:get-version', () => app.getVersion());
+  ipcMain.handle('koma:get-storage-path', () => app.getPath('userData'));
+  ipcMain.handle('koma:open-storage-folder', async () => {
+    const dir = app.getPath('userData');
+    const result = await shell.openPath(dir);
+    return result === '';
+  });
+  ipcMain.handle('koma:check-updates', async () => {
+    if (!app.isPackaged) {
+      return {
+        started: false,
+        reason: 'Auto-updates run automatically in the installed Koma desktop app.',
+      };
+    }
+    try {
+      await autoUpdater.checkForUpdates();
+      return { started: true };
+    } catch (err) {
+      return {
+        started: false,
+        reason: err instanceof Error ? err.message : 'Could not reach update server.',
+      };
+    }
+  });
+  ipcMain.handle('koma:install-update', () => {
+    if (app.isPackaged) {
+      autoUpdater.quitAndInstall(false, true);
+    }
+  });
+}
+
 function createMainWindow() {
   const state = readWindowState();
 
@@ -179,6 +259,8 @@ if (!gotSingleInstanceLock) {
     app.setAppUserModelId('com.koma.reader');
     Menu.setApplicationMenu(null);
     registerAppProtocol();
+    registerIpcHandlers();
+    setupAutoUpdater();
     createMainWindow();
 
     app.on('activate', () => {

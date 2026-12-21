@@ -8,8 +8,12 @@ files:
   - dist/**/*
   - electron/**/*
   - package.json
+publish:
+  provider: github
+  releaseType: release
 win:
   icon: public/pwa-512x512.png
+  verifyUpdateCodeSignature: false
   target:
     - target: nsis
       arch:

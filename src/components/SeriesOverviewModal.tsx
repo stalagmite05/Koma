@@ -52,6 +52,7 @@ interface SeriesOverviewModalProps {
   onSetAllChaptersRead: (seriesId: string, read: boolean) => void;
   onRenameChapter: (seriesId: string, chapterId: string, newName: string) => void;
   onDeleteChapter: (seriesId: string, chapterId: string) => void;
+  onDeleteSeries: (seriesId: string) => void;
   onClose: () => void;
 }
 
@@ -78,6 +79,7 @@ export function SeriesOverviewModal({
   onSetAllChaptersRead,
   onRenameChapter,
   onDeleteChapter,
+  onDeleteSeries,
   onClose,
 }: SeriesOverviewModalProps) {
   const appendInputRef = useRef<HTMLInputElement | null>(null);
@@ -86,6 +88,7 @@ export function SeriesOverviewModal({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDeleteSeries, setConfirmDeleteSeries] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
 
@@ -475,6 +478,38 @@ export function SeriesOverviewModal({
                   >
                     <Download className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>Export Notes .md</span>
+                  </button>
+                )}
+
+                {confirmDeleteSeries ? (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteSeries(series.id);
+                        onClose();
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md bg-[#E11D48] hover:bg-[#BE123C] text-white transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Confirm delete</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteSeries(false)}
+                      className="px-2.5 py-2 text-xs text-[#A1A1AA] hover:text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteSeries(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#1C1C21] border border-white/[0.1] text-[#A1A1AA] hover:text-[#FDA4AF] hover:border-[#E11D48]/40 hover:bg-[#E11D48]/10 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Delete Series</span>
                   </button>
                 )}
               </div>
