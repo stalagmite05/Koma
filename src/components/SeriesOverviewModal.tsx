@@ -35,6 +35,13 @@ import {
   getSeriesWordAndPageCounts,
 } from '../utils/anilist';
 import { exportHighlightsMarkdown } from '../utils/exportNotes';
+import {
+  ChapterPageSize,
+  ChapterPageSizePicker,
+  ChapterPaginationFooter,
+  loadChapterPageSize,
+  saveChapterPageSize,
+} from './ChapterPaginationControls';
 
 interface SeriesOverviewModalProps {
   series: Series;
@@ -85,12 +92,20 @@ export function SeriesOverviewModal({
   const appendInputRef = useRef<HTMLInputElement | null>(null);
   const [chapterQuery, setChapterQuery] = useState('');
   const [reverseOrder, setReverseOrder] = useState(false);
+  const [chapterPage, setChapterPage] = useState(1);
+  const [chaptersPerPage, setChaptersPerPage] = useState<ChapterPageSize>(() =>
+    loadChapterPageSize()
+  );
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmDeleteSeries, setConfirmDeleteSeries] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const dragDepthRef = useRef(0);
+
+  useEffect(() => {
+    setChapterPage(1);
+  }, [series.id, chapterQuery, reverseOrder]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -163,6 +178,13 @@ export function SeriesOverviewModal({
       : indexed;
     return reverseOrder ? [...matching].reverse() : matching;
   }, [series.chapters, chapterQuery, reverseOrder]);
+
+  const totalChapterPages = Math.max(1, Math.ceil(filteredChapters.length / chaptersPerPage));
+  const safeChapterPage = Math.min(chapterPage, totalChapterPages);
+  const paginatedChapters = useMemo(() => {
+    const start = (safeChapterPage - 1) * chaptersPerPage;
+    return filteredChapters.slice(start, start + chaptersPerPage);
+  }, [filteredChapters, safeChapterPage, chaptersPerPage]);
 
   const hasFiles = (dt: DataTransfer) => Array.from(dt.types).includes('Files');
 
@@ -577,7 +599,7 @@ export function SeriesOverviewModal({
               <span>Drop new chapter files anywhere here — or click to pick files</span>
             </button>
 
-            {/* Chapter search & reverse sort */}
+            {/* Chapter search, per-page selector & reverse sort */}
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative flex-1 min-w-[180px]">
                 <Search
@@ -592,6 +614,14 @@ export function SeriesOverviewModal({
                   className="w-full pl-8 pr-3 py-1.5 text-xs rounded-md bg-[#0C0C0E] border border-white/[0.09] text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#E11D48]"
                 />
               </div>
+              <ChapterPageSizePicker
+                pageSize={chaptersPerPage}
+                onChange={(next) => {
+                  setChaptersPerPage(next);
+                  saveChapterPageSize(next);
+                  setChapterPage(1);
+                }}
+              />
               <button
                 type="button"
                 onClick={() => setReverseOrder((v) => !v)}
@@ -603,12 +633,12 @@ export function SeriesOverviewModal({
             </div>
 
             <div className="divide-y divide-white/[0.06] border-y border-white/[0.06]">
-              {filteredChapters.length === 0 ? (
+              {paginatedChapters.length === 0 ? (
                 <p className="py-6 text-center text-xs text-[#71717A]">
                   No chapters match your filter.
                 </p>
               ) : (
-                filteredChapters.map(({ ch: chapter, idx: index }) => {
+                paginatedChapters.map(({ ch: chapter, idx: index }) => {
                   const isCurrent = progress?.chapterId === chapter.id;
                   const isCompleted = completedIds.includes(chapter.id);
                   const isNovelCh = chapter.contentType === 'novel';
@@ -779,6 +809,14 @@ export function SeriesOverviewModal({
                 })
               )}
             </div>
+
+            <ChapterPaginationFooter
+              page={safeChapterPage}
+              totalPages={totalChapterPages}
+              totalItems={filteredChapters.length}
+              pageSize={chaptersPerPage}
+              onPageChange={setChapterPage}
+            />
           </div>
         </div>
       </div>

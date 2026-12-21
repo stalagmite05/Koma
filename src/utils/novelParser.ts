@@ -1,6 +1,6 @@
 import JSZip from 'jszip';
 import { Chapter, NovelBlock, Series, TextRun } from '../types/reader';
-import { isImageFilename, naturalCompare, stripExtension } from './cbzParser';
+import { isImageFilename, naturalCompare, nextUniqueId, stripExtension } from './cbzParser';
 
 export interface ParsedNovelResult {
   series: Series;
@@ -690,7 +690,7 @@ function splitTextIntoChapters(
   if (valid.length === 0) return [];
 
   return valid.map((section, idx) => {
-    const id = `txt-${Date.now()}-${idx}`;
+    const id = nextUniqueId(`txt-${idx}`);
     const blocks = parsePlainTextOrMarkdown(section.bodyLines.join('\n'), id, siblingImages);
     const wordCount = countWordsInBlocks(blocks);
     const illustrationCount = countIllustrationsInBlocks(blocks);
@@ -800,7 +800,7 @@ async function parseEpubFile(
       const url = await resolveEpubImageUrl(zip, opfPath, entry.href, urlCache, objectUrls);
       if (url) {
         chapters.push({
-          id: `epub-img-${Date.now()}-${i}`,
+          id: nextUniqueId(`epub-img-${i}`),
           name: stripExtension(entry.href).replace(/[_-]+/g, ' ') || `Illustration ${i + 1}`,
           subtitle: buildChapterSubtitle(0, 1),
           contentType: 'novel',
@@ -859,7 +859,7 @@ async function parseEpubFile(
       : `Chapter ${String(chapters.length + 1).padStart(2, '0')}`;
 
     chapters.push({
-      id: `epub-${Date.now()}-${i}`,
+      id: nextUniqueId(`epub-${i}`),
       name: parsed.title || fallbackTitle,
       subtitle: buildChapterSubtitle(chapterWords, illustrationCount),
       contentType: 'novel',
@@ -893,7 +893,7 @@ async function parseEpubFile(
 
   return {
     series: {
-      id: `epub-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`,
+      id: nextUniqueId(`epub-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`),
       mediaType: 'novel',
       title,
       author,
@@ -1003,7 +1003,7 @@ export async function importLightNovelFiles(
       const f = textFiles[i];
       onProgress?.(`Reading ${f.name} (${i + 1}/${textFiles.length})...`);
       const raw = await f.text();
-      const id = `txt-${Date.now()}-${i}`;
+      const id = nextUniqueId(`txt-${i}`);
       const blocks = parsePlainTextOrMarkdown(raw, id, siblingImages);
       const wordCount = countWordsInBlocks(blocks);
       const illustrationCount = countIllustrationsInBlocks(blocks);
@@ -1041,7 +1041,7 @@ export async function importLightNovelFiles(
 
   return {
     series: {
-      id: `novel-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`,
+      id: nextUniqueId(`novel-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`),
       mediaType: 'novel',
       title,
       author: 'Local Library',

@@ -43,8 +43,9 @@ const ARCHIVE_BOOK_EXTS = new Set([
   '.md',
   '.markdown',
 ]);
-const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.avif', '.bmp', '.gif']);
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.webp', '.avif', '.bmp', '.gif']);
 const TEMP_DOWNLOAD_EXTS = new Set(['.crdownload', '.part', '.tmp', '.download', '.!ut']);
+const SKIPPED_HIDDEN_RE = /^\.(git|svn|hg|vscode|idea|DS_Store|Trash|stfolder|stversions|sync|thumbnails|_)/i;
 
 interface BrowserDirHandle extends FileSystemDirectoryHandle {
   queryPermission?: (desc?: { mode?: 'read' | 'readwrite' }) => Promise<PermissionState>;
@@ -125,8 +126,8 @@ export function markWatchFilesImported(fingerprints: string[]): void {
 export function clearWatchFingerprintsForRoot(rootId: string): void {
   try {
     const current = loadImportedWatchMap();
-    const desktopPrefix = `watch::${rootId}::`;
-    const browserPrefix = `watch-browser::${rootId}::`;
+    const desktopPrefix = `watch::${rootId}`;
+    const browserPrefix = `watch-browser::${rootId}`;
     const next: Record<string, number> = {};
     for (const [key, val] of Object.entries(current)) {
       if (key.startsWith(desktopPrefix) || key.startsWith(browserPrefix)) {
@@ -194,9 +195,9 @@ async function walkBrowserDir(
   depth: number,
   out: WatchedFileItem[]
 ): Promise<void> {
-  if (depth > 5) return;
+  if (depth > 8) return;
   for await (const [entryName, handle] of dirHandle.entries()) {
-    if (entryName.startsWith('.') || entryName === '__MACOSX' || entryName === 'node_modules') {
+    if (SKIPPED_HIDDEN_RE.test(entryName) || entryName === '__MACOSX' || entryName === 'node_modules') {
       continue;
     }
     if (handle.kind === 'directory') {
@@ -258,7 +259,19 @@ async function walkBrowserDir(
       nestedPrefix && !baseStem.toLowerCase().includes(nestedPrefix.toLowerCase())
         ? `${nestedPrefix} — ${baseStem}`
         : baseStem;
-    const imgChapterName = parts.length >= 2 ? parts[parts.length - 2] : seriesTitle;
+    const imgLeafDir = parts.length >= 2 ? parts[parts.length - 2] : seriesTitle;
+    const imgNestedPrefix =
+      isImage && parts.length >= 4
+        ? parts
+            .slice(1, -2)
+            .join(' / ')
+            .replace(/[_-]+/g, ' ')
+            .trim()
+        : '';
+    const imgChapterName =
+      imgNestedPrefix && !imgLeafDir.toLowerCase().includes(imgNestedPrefix.toLowerCase())
+        ? `${imgNestedPrefix} — ${imgLeafDir}`
+        : imgLeafDir;
 
     out.push({
       rootId: rootHandle.name,

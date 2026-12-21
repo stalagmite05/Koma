@@ -3,7 +3,13 @@ import unrarWasmUrl from 'node-unrar-js/dist/js/unrar.wasm?url';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { Chapter, ComicPage, Series } from '../types/reader';
-import { isImageFilename, naturalCompare, stripExtension, type ParsedImportResult } from './cbzParser';
+import {
+  isImageFilename,
+  naturalCompare,
+  nextUniqueId,
+  stripExtension,
+  type ParsedImportResult,
+} from './cbzParser';
 import { isComicInfoFilename, parseComicInfoXml, type ParsedComicInfo } from './comicInfo';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -113,7 +119,7 @@ export async function importCbrFiles(
       objectUrls.push(url);
       const dims = await measureImageDimensions(url);
       pages.push({
-        id: `cbr-${Date.now()}-${cIdx}-${pIdx}`,
+        id: nextUniqueId(`cbr-${cIdx}-${pIdx}`),
         name: entry.name.split(/[/\\]/).pop() || entry.name,
         url,
         width: dims.width,
@@ -124,7 +130,7 @@ export async function importCbrFiles(
 
     if (pages.length > 0) {
       chapters.push({
-        id: `cbr-ch-${Date.now()}-${cIdx}`,
+        id: nextUniqueId(`cbr-ch-${cIdx}`),
         name: stripExtension(file.name).replace(/_/g, ' '),
         subtitle: 'CBR Archive',
         contentType: 'images',
@@ -149,7 +155,7 @@ export async function importCbrFiles(
 
   const finalTitle = comicInfo?.series || comicInfo?.title || title;
   const series: Series = {
-    id: `cbr-${finalTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`,
+    id: nextUniqueId(`cbr-${finalTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`),
     mediaType: 'comic',
     title: finalTitle,
     author: comicInfo?.author || 'Local Library',
@@ -210,7 +216,7 @@ export async function importPdfFiles(
       const url = URL.createObjectURL(blob);
       objectUrls.push(url);
       pages.push({
-        id: `pdf-${Date.now()}-${cIdx}-${pageNum}`,
+        id: nextUniqueId(`pdf-${cIdx}-${pageNum}`),
         name: `page_${String(pageNum).padStart(3, '0')}.webp`,
         url,
         width: canvas.width,
@@ -221,7 +227,7 @@ export async function importPdfFiles(
 
     if (pages.length > 0) {
       chapters.push({
-        id: `pdf-ch-${Date.now()}-${cIdx}`,
+        id: nextUniqueId(`pdf-ch-${cIdx}`),
         name: stripExtension(file.name).replace(/_/g, ' '),
         subtitle: `PDF · ${pages.length} pages`,
         contentType: 'images',
@@ -245,7 +251,7 @@ export async function importPdfFiles(
           .trim() || 'PDF Series';
 
   const series: Series = {
-    id: `pdf-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`,
+    id: nextUniqueId(`pdf-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`),
     mediaType: 'comic',
     title,
     author: 'Local Library',

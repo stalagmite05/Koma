@@ -11,6 +11,13 @@ export function naturalCompare(a: string, b: string): number {
   return naturalCollator.compare(a, b);
 }
 
+let uniqueIdSeq = 0;
+
+export function nextUniqueId(prefix: string): string {
+  uniqueIdSeq += 1;
+  return `${prefix}-${Date.now()}-${uniqueIdSeq}`;
+}
+
 export function isImageFilename(filename: string): boolean {
   if (filename.endsWith('/') || filename.startsWith('__MACOSX') || filename.includes('/__MACOSX')) {
     return false;
@@ -19,6 +26,8 @@ export function isImageFilename(filename: string): boolean {
   return (
     lower.endsWith('.jpg') ||
     lower.endsWith('.jpeg') ||
+    lower.endsWith('.jpe') ||
+    lower.endsWith('.jfif') ||
     lower.endsWith('.png') ||
     lower.endsWith('.webp') ||
     lower.endsWith('.avif') ||
@@ -147,7 +156,7 @@ export async function importLocalFiles(
       }
 
       chapters.push({
-        id: `cbz-${Date.now()}-${cIdx}`,
+        id: nextUniqueId(`cbz-${cIdx}`),
         name: stripExtension(file.name).replace(/_/g, ' '),
         subtitle: 'CBZ Archive',
         contentType: 'images',
@@ -196,7 +205,7 @@ export async function importLocalFiles(
         objectUrls.push(url);
         const dims = await measureImageDimensions(url);
         pages.push({
-          id: `img-${Date.now()}-${cIdx}-${pIdx}`,
+          id: nextUniqueId(`img-${cIdx}-${pIdx}`),
           name: imgFile.name,
           url,
           width: dims.width,
@@ -205,7 +214,7 @@ export async function importLocalFiles(
         });
       }
       chapters.push({
-        id: `folder-${Date.now()}-${cIdx}`,
+        id: nextUniqueId(`folder-${cIdx}`),
         name: folderName,
         subtitle: 'Image Folder',
         contentType: 'images',
@@ -222,7 +231,7 @@ export async function importLocalFiles(
 
   const finalTitle = comicInfo?.series || comicInfo?.title || inferredTitle;
   const series: Series = {
-    id: `local-${finalTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`,
+    id: nextUniqueId(`local-${finalTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`),
     mediaType: 'comic',
     title: finalTitle,
     author: comicInfo?.author || 'Local Library',

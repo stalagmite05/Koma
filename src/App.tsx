@@ -134,6 +134,79 @@ function applySeriesMeta(series: Series, meta?: SeriesMeta): Series {
   };
 }
 
+function normalizeMatchKey(value: string): string {
+  return value.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function mergeDuplicateLocalSeries(
+  items: Series[],
+  customCovers?: Map<string, string>
+): {
+  deduped: Series[];
+  removedIds: string[];
+  updatedSeries: Series[];
+} {
+  const deduped: Series[] = [];
+  const removedIds: string[] = [];
+  const updatedIds = new Set<string>();
+
+  for (const item of items) {
+    if (!item.isLocal) {
+      deduped.push(item);
+      continue;
+    }
+
+    const itemTitleKey = normalizeMatchKey(item.title);
+    const matchIdx = deduped.findIndex((prev) => {
+      if (!prev.isLocal) return false;
+      if (item.watchKey && prev.watchKey && prev.watchKey === item.watchKey) return true;
+      return normalizeMatchKey(prev.title) === itemTitleKey;
+    });
+
+    if (matchIdx === -1) {
+      deduped.push(item);
+      continue;
+    }
+
+    const existing = deduped[matchIdx];
+    const chapterMap = new Map<string, Series['chapters'][number]>();
+    for (const ch of existing.chapters) {
+      chapterMap.set(normalizeMatchKey(ch.name), ch);
+    }
+    let addedFromDup = false;
+    for (const ch of item.chapters) {
+      const k = normalizeMatchKey(ch.name);
+      if (!chapterMap.has(k)) {
+        chapterMap.set(k, ch);
+        addedFromDup = true;
+      }
+    }
+
+    const mergedChapters = Array.from(chapterMap.values()).sort((a, b) =>
+      naturalCompare(a.name, b.name)
+    );
+    const preferDupCover =
+      customCovers?.has(item.id) && !customCovers?.has(existing.id);
+
+    deduped[matchIdx] = {
+      ...existing,
+      watchKey: existing.watchKey || item.watchKey,
+      coverUrl: preferDupCover ? item.coverUrl : existing.coverUrl || item.coverUrl,
+      chapters: addedFromDup ? mergedChapters : existing.chapters,
+    };
+    removedIds.push(item.id);
+    if (addedFromDup || (!existing.watchKey && item.watchKey) || preferDupCover) {
+      updatedIds.add(existing.id);
+    }
+  }
+
+  return {
+    deduped,
+    removedIds,
+    updatedSeries: deduped.filter((s) => updatedIds.has(s.id)),
+  };
+}
+
 export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>(ActiveView.Library);
   const [seriesList, setSeriesList] = useState<Series[]>([]);
@@ -212,16 +285,28 @@ export default function App() {
 
       if (savedLocal.length > 0 || customCovers.size > 0) {
         const existingIds = new Set(seriesListRef.current.map((s) => s.id));
-        const merged = [
+        const combined = [
           ...savedLocal.filter((s) => !existingIds.has(s.id)),
           ...seriesListRef.current,
         ].map((s) =>
           customCovers.has(s.id) ? { ...s, coverUrl: customCovers.get(s.id)! } : s
         );
-        seriesListRef.current = merged;
-        setSeriesList(merged);
 
-        const firstReadable = savedLocal.find((s) => s.chapters.length > 0);
+        const { deduped, removedIds, updatedSeries } = mergeDuplicateLocalSeries(
+          combined,
+          customCovers
+        );
+        for (const dupId of removedIds) {
+          void removePersistedLocalSeries(dupId);
+        }
+        for (const updated of updatedSeries) {
+          void persistLocalSeries(updated);
+        }
+
+        seriesListRef.current = deduped;
+        setSeriesList(deduped);
+
+        const firstReadable = deduped.find((s) => s.isLocal && s.chapters.length > 0);
         if (firstReadable) {
           setReaderTarget((prev) =>
             prev.seriesId
@@ -263,6 +348,21 @@ export default function App() {
       coverMap.forEach((u) => URL.revokeObjectURL(u));
       if (progressSaveTimerRef.current) window.clearTimeout(progressSaveTimerRef.current);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Prevent stray file drops outside LibraryView from navigating/reloading Chromium
+  useEffect(() => {
+    const preventFileNavigation = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('dragover', preventFileNavigation);
+    window.addEventListener('drop', preventFileNavigation);
+    return () => {
+      window.removeEventListener('dragover', preventFileNavigation);
+      window.removeEventListener('drop', preventFileNavigation);
     };
   }, []);
 
@@ -1150,7 +1250,6 @@ export default function App() {
     const list = Array.from(files);
     const hasNovelFile = list.some((f) => /\.(epub|txt|md|markdown)$/i.test(f.name));
     const hasPdfFile = list.some((f) => /\.pdf$/i.test(f.name));
-    const hasCbrFile = list.some((f) => /\.cbr$/i.test(f.name));
 
     if (hasNovelFile) {
       setImportStatus('Parsing light novel…');
@@ -1163,12 +1262,39 @@ export default function App() {
         (msg) => setImportStatus(msg)
       );
     }
-    if (hasCbrFile) {
+
+    // Sniff magic bytes for comic archives so .rar files and misnamed RAR/ZIP archives extract cleanly
+    const rarArchiveFiles: File[] = [];
+    const zipOrOtherFiles: File[] = [];
+    for (const f of list) {
+      if (/\.(cbz|zip|cbr|rar)$/i.test(f.name)) {
+        try {
+          const head = new Uint8Array(await f.slice(0, 4).arrayBuffer());
+          const isRarSig =
+            head.length >= 4 &&
+            head[0] === 0x52 &&
+            head[1] === 0x61 &&
+            head[2] === 0x72 &&
+            head[3] === 0x21;
+          const isZipSig = head.length >= 2 && head[0] === 0x50 && head[1] === 0x4b;
+          if (isRarSig || (!isZipSig && /\.(cbr|rar)$/i.test(f.name))) {
+            rarArchiveFiles.push(f);
+            continue;
+          }
+        } catch {
+          if (/\.(cbr|rar)$/i.test(f.name)) {
+            rarArchiveFiles.push(f);
+            continue;
+          }
+        }
+      }
+      zipOrOtherFiles.push(f);
+    }
+
+    const hasNonRarZip = zipOrOtherFiles.some((f) => /\.(cbz|zip|cbr|rar)$/i.test(f.name));
+    if (rarArchiveFiles.length > 0 && !hasNonRarZip) {
       setImportStatus('Extracting RAR archive…');
-      return await importCbrFiles(
-        list.filter((f) => /\.cbr$/i.test(f.name)),
-        (msg) => setImportStatus(msg)
-      );
+      return await importCbrFiles(rarArchiveFiles, (msg) => setImportStatus(msg));
     }
     setImportStatus('Scanning archives…');
     return await importLocalFiles(list, (msg) => setImportStatus(msg));
@@ -1185,6 +1311,7 @@ export default function App() {
         const comicInfo: ParsedComicInfo | undefined =
           'comicInfo' in result ? (result.comicInfo as ParsedComicInfo | undefined) : undefined;
         localObjectUrlsRef.current.set(series.id, objectUrls);
+        seriesListRef.current = [series, ...seriesListRef.current];
         setSeriesList((prev) => [series, ...prev]);
 
         // Auto-seed tags & reading direction from ComicInfo.xml when found
@@ -1236,7 +1363,10 @@ export default function App() {
   );
 
   const parseWatchedSeriesGroup = useCallback(
-    async (items: WatchedFileItem[]) => {
+    async (
+      items: WatchedFileItem[],
+      onBatchProgress?: (completed: number, total: number) => void
+    ) => {
       const coverItems = items.filter((i) => i.isImage && i.isCoverImage);
       const epubItems = items.filter((i) => /\.epub$/i.test(i.name));
       const textItems = items.filter((i) => /\.(txt|md|markdown)$/i.test(i.name));
@@ -1288,9 +1418,23 @@ export default function App() {
       let comicInfo: ParsedComicInfo | undefined;
       const importedFingerprints: string[] = [];
 
-      for (const batch of batches) {
+      const FILE_LOAD_CHUNK_SIZE = 6;
+
+      for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+        const batch = batches[batchIdx];
+        onBatchProgress?.(batchIdx + 1, batches.length);
         try {
-          const fileObjs = await Promise.all(batch.items.map((item) => loadWatchedFileAsFile(item)));
+          // Load files in small chunks so large image folders don't spike renderer RAM
+          const fileObjs: File[] = [];
+          for (let i = 0; i < batch.items.length; i += FILE_LOAD_CHUNK_SIZE) {
+            const slice = batch.items.slice(i, i + FILE_LOAD_CHUNK_SIZE);
+            const loaded = await Promise.all(slice.map((item) => loadWatchedFileAsFile(item)));
+            fileObjs.push(...loaded);
+            if (i + FILE_LOAD_CHUNK_SIZE < batch.items.length) {
+              await new Promise((resolve) => window.setTimeout(resolve, 12));
+            }
+          }
+
           const res = await parseFilesToResult(fileObjs);
           if (!baseSeries) baseSeries = res.series;
           if (!comicInfo && 'comicInfo' in res) {
@@ -1307,6 +1451,11 @@ export default function App() {
           }
         } catch {
           // Leave failed/incomplete files unmarked so they retry on next scan
+        }
+
+        // Pace chapter extraction so UI stays responsive and memory can be reclaimed
+        if (batchIdx + 1 < batches.length) {
+          await new Promise((resolve) => window.setTimeout(resolve, 25));
         }
       }
 
@@ -1363,7 +1512,26 @@ export default function App() {
         }
 
         const importedMap = loadImportedWatchMap();
-        const freshFiles = bundle.files.filter((f) => !(buildWatchFingerprint(f) in importedMap));
+        const freshFiles = bundle.files.filter((f) => {
+          const fp = buildWatchFingerprint(f);
+          if (!(fp in importedMap)) return true;
+          // Self-heal: if a matching local series exists in library but this chapter is missing, re-queue it
+          if (!f.isCoverImage && !/\.(epub|txt|md|markdown)$/i.test(f.name)) {
+            const targetSeries = seriesListRef.current.find(
+              (s) =>
+                s.watchKey === f.seriesKey ||
+                normalizeMatchKey(s.title) === normalizeMatchKey(f.seriesTitle)
+            );
+            if (targetSeries) {
+              const expectedChKey = normalizeMatchKey(f.chapterName);
+              const hasChapter = targetSeries.chapters.some(
+                (c) => normalizeMatchKey(c.name) === expectedChKey
+              );
+              if (!hasChapter) return true;
+            }
+          }
+          return false;
+        });
 
         if (freshFiles.length === 0) {
           if (!silent) {
@@ -1396,28 +1564,44 @@ export default function App() {
         for (const [seriesKey, group] of bySeries.entries()) {
           try {
             setImportStatus(`Auto-reading ${group.title}…`);
-            const parsed = await parseWatchedSeriesGroup(group.items);
+            const parsed = await parseWatchedSeriesGroup(group.items, (done, total) => {
+              setImportStatus(
+                total > 1
+                  ? `Auto-reading ${group.title} (${done}/${total})…`
+                  : `Auto-reading ${group.title}…`
+              );
+            });
 
-            const normalizedGroupTitle = group.title.trim().toLowerCase();
-            const existingSeries = seriesListRef.current.find(
-              (s) =>
-                s.watchKey === seriesKey ||
-                s.title.trim().toLowerCase() === normalizedGroupTitle
-            );
+            const resolvedCandidateTitle =
+              parsed.comicInfo?.series ||
+              parsed.comicInfo?.title ||
+              group.title ||
+              parsed.baseSeries?.title ||
+              '';
+            const normalizedGroupTitle = normalizeMatchKey(group.title);
+            const normalizedResolvedTitle = normalizeMatchKey(resolvedCandidateTitle);
+            const existingSeries = seriesListRef.current.find((s) => {
+              if (s.watchKey === seriesKey) return true;
+              const tKey = normalizeMatchKey(s.title);
+              return (
+                tKey === normalizedGroupTitle ||
+                (normalizedResolvedTitle.length > 0 && tKey === normalizedResolvedTitle)
+              );
+            });
 
             if (existingSeries) {
               const existingNames = new Set(
-                existingSeries.chapters.map((c) => c.name.trim().toLowerCase())
+                existingSeries.chapters.map((c) => normalizeMatchKey(c.name))
               );
               const uniqueNewChapters = parsed.chapters.filter(
-                (ch) => !existingNames.has(ch.name.trim().toLowerCase())
+                (ch) => !existingNames.has(normalizeMatchKey(ch.name))
               );
 
               if (parsed.coverFile && parsed.customCoverUrl) {
                 const oldCustom = customCoverUrlsRef.current.get(existingSeries.id);
                 if (oldCustom) URL.revokeObjectURL(oldCustom);
                 customCoverUrlsRef.current.set(existingSeries.id, parsed.customCoverUrl);
-                void persistCustomCover(existingSeries.id, parsed.coverFile);
+                await persistCustomCover(existingSeries.id, parsed.coverFile);
               }
 
               if (uniqueNewChapters.length > 0 || parsed.customCoverUrl) {
@@ -1444,7 +1628,7 @@ export default function App() {
                   prev.map((s) => (s.id === existingSeries.id ? nextSeries : s))
                 );
                 if (nextSeries.isLocal) {
-                  void persistLocalSeries(nextSeries);
+                  await persistLocalSeries(nextSeries);
                 }
                 if (uniqueNewChapters.length > 0) {
                   setSeriesMetaMap((prev) => {
@@ -1497,13 +1681,13 @@ export default function App() {
 
               if (parsed.coverFile && parsed.customCoverUrl) {
                 customCoverUrlsRef.current.set(newSeries.id, parsed.customCoverUrl);
-                void persistCustomCover(newSeries.id, parsed.coverFile);
+                await persistCustomCover(newSeries.id, parsed.coverFile);
               }
 
               localObjectUrlsRef.current.set(newSeries.id, parsed.objectUrls);
               seriesListRef.current = [newSeries, ...seriesListRef.current];
               setSeriesList((prev) => [newSeries, ...prev]);
-              void persistLocalSeries(newSeries);
+              await persistLocalSeries(newSeries);
 
               if (parsed.comicInfo?.tags && parsed.comicInfo.tags.length > 0) {
                 const tags = parsed.comicInfo.tags;
@@ -1540,6 +1724,8 @@ export default function App() {
                 markWatchFilesImported(parsed.importedFingerprints);
               }
             }
+            // Brief pause between series so Chromium can GC extracted buffers smoothly
+            await new Promise((resolve) => window.setTimeout(resolve, 40));
           } catch {
             // Skip unreadable sub-group without halting remaining series
           }
@@ -2302,7 +2488,8 @@ export default function App() {
           watchFolders={watchFolders}
           isScanningWatch={isScanningWatch}
           onAddWatchFolder={() => void handleAddWatchFolder()}
-          onScanWatchFolders={() => void handleScanWatchNow()}
+          onRemoveWatchFolder={(id) => void handleRemoveWatchFolder(id)}
+          onScanWatchFolders={(forceId) => void handleScanWatchNow(forceId)}
           onExportBackup={handleExportBackup}
           onImportBackup={handleImportBackup}
           onOpenStorageExplorer={() => setShowStorageExplorer(true)}

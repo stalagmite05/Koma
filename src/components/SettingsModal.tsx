@@ -23,6 +23,7 @@ import {
   getDesktopVersion,
   installDesktopUpdate,
   isDesktopApp,
+  openDesktopFolderPath,
   openDesktopStorageFolder,
 } from '../utils/desktopBridge';
 import type { WatchFolderEntry } from '../utils/watchFolders';
@@ -42,7 +43,7 @@ import {
   ReadingGoals,
 } from '../types/reader';
 
-export type SettingsTab = 'general' | 'comics' | 'novels' | 'shortcuts' | 'data';
+export type SettingsTab = 'general' | 'folders' | 'comics' | 'novels' | 'shortcuts' | 'data';
 
 interface SettingsModalProps {
   settings: ReaderSettings;
@@ -58,7 +59,8 @@ interface SettingsModalProps {
   watchFolders?: WatchFolderEntry[];
   isScanningWatch?: boolean;
   onAddWatchFolder?: () => void;
-  onScanWatchFolders?: () => void;
+  onRemoveWatchFolder?: (folderId: string) => void;
+  onScanWatchFolders?: (forceRootId?: string) => void;
   onExportBackup: () => void;
   onImportBackup: (file: File) => void;
   onOpenStorageExplorer: () => void;
@@ -201,6 +203,7 @@ export function SettingsModal({
   watchFolders = [],
   isScanningWatch = false,
   onAddWatchFolder,
+  onRemoveWatchFolder,
   onScanWatchFolders,
   onExportBackup,
   onImportBackup,
@@ -267,8 +270,14 @@ export function SettingsModal({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [capturing, onUpdateKeybind, onClose]);
 
-  const tabs: { id: SettingsTab; label: string; icon: typeof Settings }[] = [
+  const tabs: { id: SettingsTab; label: string; icon: typeof Settings; badge?: number }[] = [
     { id: 'general', label: 'General', icon: SlidersHorizontal },
+    {
+      id: 'folders',
+      label: 'Watch Folders',
+      icon: FolderSync,
+      badge: watchFolders.length > 0 ? watchFolders.length : undefined,
+    },
     { id: 'comics', label: 'Comics', icon: ImageIcon },
     { id: 'novels', label: 'Novels', icon: BookOpen },
     { id: 'shortcuts', label: 'Shortcuts', icon: Keyboard },
@@ -325,7 +334,7 @@ export function SettingsModal({
             aria-label="Settings sections"
             className="flex sm:flex-col gap-1 p-3 sm:w-44 border-b sm:border-b-0 sm:border-r border-white/[0.08] bg-[#101013] overflow-x-auto shrink-0"
           >
-            {tabs.map(({ id, label, icon: Icon }) => {
+            {tabs.map(({ id, label, icon: Icon, badge }) => {
               const active = tab === id;
               return (
                 <button
@@ -335,14 +344,21 @@ export function SettingsModal({
                     setTab(id);
                     setConfirmAction(null);
                   }}
-                  className={`flex items-center gap-2 px-3 py-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                     active
                       ? 'bg-[#E11D48]/15 text-[#FDA4AF] border border-[#E11D48]/35'
                       : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.05] border border-transparent'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>{label}</span>
+                  <span className="flex items-center gap-2">
+                    <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{label}</span>
+                  </span>
+                  {badge !== undefined && (
+                    <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-[#E11D48]/20 text-[#FDA4AF]">
+                      {badge}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -435,6 +451,130 @@ export function SettingsModal({
                     step={5}
                     onChange={(autoScrollSpeed) => onUpdateSettings({ autoScrollSpeed })}
                   />
+                </section>
+              </div>
+            )}
+
+            {tab === 'folders' && (
+              <div className="space-y-5">
+                <section className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-[#71717A]">
+                        Auto-Watch Manga Folders
+                      </h3>
+                      <p className="text-xs text-[#A1A1AA] mt-1">
+                        Choose your main library folder containing a subfolder per series. Koma checks it automatically on startup and whenever new files arrive.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onAddWatchFolder && (
+                      <button
+                        type="button"
+                        onClick={onAddWatchFolder}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#E11D48] hover:bg-[#BE123C] rounded-md cursor-pointer"
+                      >
+                        <FolderSync className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Add Watch Folder</span>
+                      </button>
+                    )}
+                    {watchFolders.length > 0 && onScanWatchFolders && (
+                      <button
+                        type="button"
+                        disabled={isScanningWatch}
+                        onClick={() => onScanWatchFolders()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#F4F4F5] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${isScanningWatch ? 'animate-spin text-[#E11D48]' : ''}`}
+                          aria-hidden="true"
+                        />
+                        <span>{isScanningWatch ? 'Scanning…' : 'Scan Now'}</span>
+                      </button>
+                    )}
+                  </div>
+                </section>
+
+                <section className="space-y-2 border-t border-white/[0.08] pt-4">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-semibold uppercase tracking-wider text-[#71717A]">
+                      Watched Folders ({watchFolders.length})
+                    </h4>
+                  </div>
+
+                  {watchFolders.length === 0 ? (
+                    <div className="rounded-md border border-dashed border-white/[0.12] bg-[#0C0C0E] p-5 text-center space-y-1.5">
+                      <p className="text-xs font-medium text-[#D4D4D8]">
+                        No watch folders configured yet
+                      </p>
+                      <p className="text-[11px] text-[#71717A]">
+                        Click <span className="text-[#F4F4F5]">Add Watch Folder</span> above and select your parent manga folder (e.g. <span className="font-mono text-[#A1A1AA]">Manga\Series Name\Chapter 01.cbz</span>).
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-white/[0.07] rounded-md border border-white/[0.09] bg-[#0C0C0E]">
+                      {watchFolders.map((folder) => (
+                        <div
+                          key={folder.id}
+                          className="flex flex-wrap items-center justify-between gap-2.5 p-3 text-xs"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-2">
+                              <FolderOpen className="w-3.5 h-3.5 text-[#E11D48] shrink-0" aria-hidden="true" />
+                              <span className="font-medium text-[#F4F4F5] truncate">{folder.name}</span>
+                              {folder.needsPermission && (
+                                <span className="px-1.5 py-0.5 text-[10px] rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                  Click Scan Now to grant access
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] font-mono text-[#71717A] truncate pl-5">
+                              {folder.path || 'Browser folder permission'}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {inDesktop && folder.path && (
+                              <button
+                                type="button"
+                                onClick={() => void openDesktopFolderPath(folder.path!)}
+                                className="px-2.5 py-1 rounded bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.09] text-[#D4D4D8] cursor-pointer"
+                              >
+                                Open
+                              </button>
+                            )}
+                            {onScanWatchFolders && (
+                              <button
+                                type="button"
+                                disabled={isScanningWatch}
+                                onClick={() => onScanWatchFolders(folder.id)}
+                                title="Re-scan all files in this watched folder"
+                                className="px-2.5 py-1 rounded bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.09] text-[#D4D4D8] cursor-pointer disabled:opacity-50"
+                              >
+                                Rescan
+                              </button>
+                            )}
+                            {onRemoveWatchFolder && (
+                              <button
+                                type="button"
+                                onClick={() => onRemoveWatchFolder(folder.id)}
+                                aria-label={`Remove watched folder ${folder.name}`}
+                                className="p-1.5 rounded text-[#71717A] hover:text-[#FDA4AF] hover:bg-[#E11D48]/15 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-[#71717A] pt-1 leading-relaxed">
+                    Expected structure: <span className="font-mono text-[#A1A1AA]">Watched Folder / Series Name / Chapter 01.cbz</span> (supports <span className="font-mono">.cbz</span>, <span className="font-mono">.cbr</span>, <span className="font-mono">.pdf</span>, <span className="font-mono">.epub</span>, <span className="font-mono">.txt</span>, <span className="font-mono">.md</span>, chapter image folders, and <span className="font-mono">cover.jpg</span>).
+                  </p>
                 </section>
               </div>
             )}
@@ -823,11 +963,18 @@ export function SettingsModal({
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setTab('folders')}
+                            className="px-3 py-1.5 text-xs font-medium text-[#D4D4D8] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md cursor-pointer"
+                          >
+                            Manage
+                          </button>
                           {watchFolders.length > 0 && onScanWatchFolders && (
                             <button
                               type="button"
                               disabled={isScanningWatch}
-                              onClick={onScanWatchFolders}
+                              onClick={() => onScanWatchFolders()}
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#F4F4F5] bg-[#1C1C21] hover:bg-[#27272A] border border-white/[0.1] rounded-md cursor-pointer disabled:opacity-60"
                             >
                               <RefreshCw

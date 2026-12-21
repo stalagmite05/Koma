@@ -12,7 +12,7 @@ const ICON_PATH = fs.existsSync(path.join(DIST_DIR, 'pwa-512x512.png'))
   : path.resolve(__dirname, '..', 'public', 'pwa-512x512.png');
 
 const ARCHIVE_BOOK_EXTS = new Set(['.cbz', '.zip', '.cbr', '.rar', '.pdf', '.epub', '.txt', '.md', '.markdown']);
-const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.avif', '.bmp', '.gif']);
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.webp', '.avif', '.bmp', '.gif']);
 const TEMP_DOWNLOAD_EXTS = new Set(['.crdownload', '.part', '.tmp', '.download', '.!ut']);
 
 protocol.registerSchemesAsPrivileged([
@@ -126,13 +126,27 @@ function isFileReadableNow(fullPath) {
   }
 }
 
+const SKIPPED_WATCH_DIRS = new Set([
+  '__macosx',
+  'node_modules',
+  'appdata',
+  '$recycle.bin',
+  'system volume information',
+  'windows',
+  'program files',
+  'program files (x86)',
+  'programdata',
+]);
+const SKIPPED_HIDDEN_RE = /^\.(git|svn|hg|vscode|idea|DS_Store|Trash|stfolder|stversions|sync|thumbnails|_)/i;
+const MAX_WATCH_FILES = 100000;
+
 function walkWatchedFolder(rootDir) {
   const resolvedRoot = path.resolve(rootDir);
   if (!fs.existsSync(resolvedRoot)) return [];
   const results = [];
 
   function walk(dir, depth) {
-    if (depth > 5) return;
+    if (depth > 8 || results.length >= MAX_WATCH_FILES) return;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -140,8 +154,14 @@ function walkWatchedFolder(rootDir) {
       return;
     }
 
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
     for (const entry of entries) {
-      if (entry.name.startsWith('.') || entry.name === '__MACOSX' || entry.name === 'node_modules') {
+      if (results.length >= MAX_WATCH_FILES) break;
+      if (
+        SKIPPED_HIDDEN_RE.test(entry.name) ||
+        SKIPPED_WATCH_DIRS.has(entry.name.toLowerCase())
+      ) {
         continue;
       }
       const fullPath = path.join(dir, entry.name);
@@ -202,8 +222,19 @@ function walkWatchedFolder(rootDir) {
         nestedPrefix && !baseStem.toLowerCase().includes(nestedPrefix.toLowerCase())
           ? `${nestedPrefix} — ${baseStem}`
           : baseStem;
+      const imgLeafDir = relParts.length >= 2 ? relParts[relParts.length - 2] : seriesTitle;
+      const imgNestedPrefix =
+        isImage && relParts.length >= 4
+          ? relParts
+              .slice(1, -2)
+              .join(' / ')
+              .replace(/[_-]+/g, ' ')
+              .trim()
+          : '';
       const imgChapterName =
-        relParts.length >= 2 ? relParts[relParts.length - 2] : seriesTitle;
+        imgNestedPrefix && !imgLeafDir.toLowerCase().includes(imgNestedPrefix.toLowerCase())
+          ? `${imgNestedPrefix} — ${imgLeafDir}`
+          : imgLeafDir;
 
       results.push({
         rootDir: resolvedRoot,
@@ -291,6 +322,16 @@ function registerAppProtocol() {
     }
 
     const safeRelPath = relPath.replace(/^\/+/, '');
+    if (
+      safeRelPath === 'sw.js' ||
+      safeRelPath === 'registerSW.js' ||
+      safeRelPath.startsWith('workbox-')
+    ) {
+      return new Response('', {
+        status: 200,
+        headers: { 'content-type': 'application/javascript; charset=utf-8' },
+      });
+    }
     let candidate = path.resolve(DIST_DIR, safeRelPath);
 
     if (!candidate.startsWith(DIST_DIR)) {
@@ -350,9 +391,14 @@ function setupAutoUpdater() {
   });
 
   autoUpdater.on('error', (err) => {
+    const raw = err instanceof Error ? err.message : 'Unable to check for updates';
+    const message =
+      raw.includes('404') || raw.includes('releases.atom')
+        ? 'Cannot read GitHub Releases (404). Make sure the stalagmite05/Koma repo is Public on GitHub.'
+        : raw.split('\n')[0].slice(0, 140);
     sendUpdateStatus({
       state: 'error',
-      message: err instanceof Error ? err.message : 'Unable to check for updates',
+      message,
     });
   });
 
@@ -505,6 +551,29 @@ function createMainWindow() {
         shell.openExternal(url);
       }
     }
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (details.reason === 'clean-exit') return;
+    const reasonText =
+      details.reason === 'oom'
+        ? 'Koma ran out of memory while processing a large file or folder.'
+        : `Koma renderer stopped (${details.reason}).`;
+    dialog
+      .showMessageBox(mainWindow, {
+        type: 'warning',
+        title: 'Koma Window Interrupted',
+        message: reasonText,
+        buttons: ['Reload Koma', 'Close'],
+        defaultId: 0,
+      })
+      .then((res) => {
+        if (res.response === 0 && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.reload();
+        }
+      })
+      .catch(() => {});
   });
 
   const devUrl = process.env.ELECTRON_START_URL;

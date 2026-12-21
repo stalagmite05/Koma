@@ -50,6 +50,13 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function formatTotalGb(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0.00 GB';
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb < 0.01) return '< 0.01 GB';
+  return `${gb.toFixed(2)} GB`;
+}
+
 function sanitizeFilename(name: string): string {
   return name.replace(/[<>:"/\\|?*]+/g, '_').trim() || 'chapter';
 }
@@ -234,7 +241,7 @@ export function StorageExplorerModal({
               <p className="text-xs font-mono text-[#A1A1AA] truncate">
                 {inDesktop
                   ? desktopPath || 'AppData\\Roaming\\Koma'
-                  : `${formatBytes(sizeData.totalBytes || quotaInfo?.usage || 0)} across ${seriesList.length} series (${totalChapters} chapters)`}
+                  : `${formatTotalGb(sizeData.totalBytes || quotaInfo?.usage || 0)} across ${seriesList.length} series (${totalChapters} chapters)`}
               </p>
             </div>
 
@@ -310,9 +317,9 @@ export function StorageExplorerModal({
             </div>
 
             <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-[#A1A1AA]">
-              <span>Stored: {formatBytes(sizeData.totalBytes)}</span>
+              <span>Stored: {formatTotalGb(sizeData.totalBytes)}</span>
               {quotaInfo && quotaInfo.quota > 0 && (
-                <span>· Quota: {formatBytes(quotaInfo.quota)}</span>
+                <span>· Quota: {formatTotalGb(quotaInfo.quota)}</span>
               )}
             </div>
           </div>

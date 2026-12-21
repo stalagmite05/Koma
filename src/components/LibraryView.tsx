@@ -38,6 +38,13 @@ import {
 import { estimateNovelPages, getSeriesWordAndPageCounts } from '../utils/anilist';
 import { ProgressMap, SeriesMetaMap } from '../utils/storage';
 import type { WatchFolderEntry } from '../utils/watchFolders';
+import {
+  ChapterPageSize,
+  ChapterPageSizePicker,
+  ChapterPaginationFooter,
+  loadChapterPageSize,
+  saveChapterPageSize,
+} from './ChapterPaginationControls';
 
 interface LibraryViewProps {
   seriesList: Series[];
@@ -87,6 +94,13 @@ function formatDurationShort(totalSec: number): string {
   const hrs = Math.floor(mins / 60);
   const rem = mins % 60;
   return rem > 0 ? `${hrs}h ${rem}m` : `${hrs}h`;
+}
+
+function formatStorageGb(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0.00 GB';
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb < 0.01) return '< 0.01 GB';
+  return `${gb.toFixed(2)} GB`;
 }
 
 function formatRelativeTime(timestamp: number): string {
@@ -183,7 +197,7 @@ export function LibraryView({
     return () => {
       active = false;
     };
-  }, [seriesList.length]);
+  }, [seriesList]);
   const [statusFilter, setStatusFilter] = useState<'all' | ReadingStatus>('all');
   const [tagFilter, setTagFilter] = useState<string>('all');
   const [collectionFilter, setCollectionFilter] = useState<string>('all');
@@ -191,6 +205,10 @@ export function LibraryView({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedSeriesId, setSelectedSeriesId] = useState<string>(seriesList[0]?.id ?? '');
   const [chapterQuery, setChapterQuery] = useState('');
+  const [chapterPage, setChapterPage] = useState(1);
+  const [chaptersPerPage, setChaptersPerPage] = useState<ChapterPageSize>(() =>
+    loadChapterPageSize()
+  );
   const [renamingChapterId, setRenamingChapterId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteChapterId, setConfirmDeleteChapterId] = useState<string | null>(null);
@@ -199,6 +217,11 @@ export function LibraryView({
   const backupInputRef = useRef<HTMLInputElement | null>(null);
   const appendInputRef = useRef<HTMLInputElement | null>(null);
   const clickTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setChapterPage(1);
+    setChaptersPerPage(loadChapterPageSize());
+  }, [selectedSeriesId, chapterQuery]);
 
   useEffect(() => {
     return () => {
@@ -1607,66 +1630,95 @@ export function LibraryView({
               <p className="text-[11px] text-[#71717A]">
                 Tip: drop chapter files directly onto this list or onto any series cover to add them. Drag rows to reorder.
               </p>
-              <div className="relative w-full sm:w-56">
-                <Search
-                  className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  aria-hidden="true"
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+                <ChapterPageSizePicker
+                  pageSize={chaptersPerPage}
+                  onChange={(next) => {
+                    setChaptersPerPage(next);
+                    saveChapterPageSize(next);
+                    setChapterPage(1);
+                  }}
                 />
-                <input
-                  type="search"
-                  value={chapterQuery}
-                  onChange={(e) => setChapterQuery(e.target.value)}
-                  placeholder="Filter chapters..."
-                  className="w-full pl-8 pr-3 py-1 text-xs rounded-md bg-[#141417] border border-white/[0.09] text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#E11D48]"
-                />
+                <div className="relative flex-1 sm:w-56 sm:flex-initial">
+                  <Search
+                    className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={chapterQuery}
+                    onChange={(e) => setChapterQuery(e.target.value)}
+                    placeholder="Filter chapters..."
+                    className="w-full pl-8 pr-3 py-1 text-xs rounded-md bg-[#141417] border border-white/[0.09] text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#E11D48]"
+                  />
+                </div>
               </div>
             </div>
 
-            <div
-              onDragOver={(e) => {
-                if (dragChapterIdx !== null || !hasDraggedFiles(e.dataTransfer)) return;
-                e.preventDefault();
-                e.stopPropagation();
-                setIsDragging(false);
-                if (!isDraggingChapters) setIsDraggingChapters(true);
-              }}
-              onDragLeave={(e) => {
-                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-                setIsDraggingChapters(false);
-              }}
-              onDrop={(e) => {
-                if (dragChapterIdx !== null || !hasDraggedFiles(e.dataTransfer)) return;
-                e.preventDefault();
-                e.stopPropagation();
-                setIsDraggingChapters(false);
-                setIsDragging(false);
-                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                  onAppendChapters(activeSeries.id, e.dataTransfer.files);
-                }
-              }}
-              className={`divide-y divide-white/[0.06] border-y rounded-md transition-colors ${
-                isDraggingChapters
-                  ? 'border-2 border-dashed border-[#E11D48] bg-[#E11D48]/[0.06]'
-                  : 'border-white/[0.06]'
-              }`}
-            >
-              {isDraggingChapters && (
-                <div className="px-4 py-3 text-center text-xs font-medium text-[#FDA4AF] flex items-center justify-center gap-2 pointer-events-none">
-                  <Upload className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />
-                  <span>Drop chapter files to add to {activeSeries.title}</span>
-                </div>
-              )}
-              {activeSeries.chapters
+            {(() => {
+              const q = chapterQuery.trim().toLowerCase();
+              const filteredActiveChapters = activeSeries.chapters
                 .map((ch, idx) => ({ ch, idx }))
                 .filter(({ ch }) => {
-                  const q = chapterQuery.trim().toLowerCase();
                   if (!q) return true;
                   return (
                     ch.name.toLowerCase().includes(q) ||
                     (ch.subtitle ?? '').toLowerCase().includes(q)
                   );
-                })
-                .map(({ ch: chapter, idx: index }) => {
+                });
+              const totalChapterPages = Math.max(
+                1,
+                Math.ceil(filteredActiveChapters.length / chaptersPerPage)
+              );
+              const safeChapterPage = Math.min(chapterPage, totalChapterPages);
+              const pageStart = (safeChapterPage - 1) * chaptersPerPage;
+              const paginatedActiveChapters = filteredActiveChapters.slice(
+                pageStart,
+                pageStart + chaptersPerPage
+              );
+
+              return (
+                <>
+                  <div
+                    onDragOver={(e) => {
+                      if (dragChapterIdx !== null || !hasDraggedFiles(e.dataTransfer)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsDragging(false);
+                      if (!isDraggingChapters) setIsDraggingChapters(true);
+                    }}
+                    onDragLeave={(e) => {
+                      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                      setIsDraggingChapters(false);
+                    }}
+                    onDrop={(e) => {
+                      if (dragChapterIdx !== null || !hasDraggedFiles(e.dataTransfer)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsDraggingChapters(false);
+                      setIsDragging(false);
+                      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                        onAppendChapters(activeSeries.id, e.dataTransfer.files);
+                      }
+                    }}
+                    className={`divide-y divide-white/[0.06] border-y rounded-md transition-colors ${
+                      isDraggingChapters
+                        ? 'border-2 border-dashed border-[#E11D48] bg-[#E11D48]/[0.06]'
+                        : 'border-white/[0.06]'
+                    }`}
+                  >
+                    {isDraggingChapters && (
+                      <div className="px-4 py-3 text-center text-xs font-medium text-[#FDA4AF] flex items-center justify-center gap-2 pointer-events-none">
+                        <Upload className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />
+                        <span>Drop chapter files to add to {activeSeries.title}</span>
+                      </div>
+                    )}
+                    {paginatedActiveChapters.length === 0 ? (
+                      <p className="py-6 text-center text-xs text-[#71717A]">
+                        No chapters match your filter.
+                      </p>
+                    ) : (
+                      paginatedActiveChapters.map(({ ch: chapter, idx: index }) => {
                   const isCurrent = activeProgress?.chapterId === chapter.id;
                   const isCompleted = activeProgress?.completedChapterIds?.includes(chapter.id);
                   const isNovelCh = chapter.contentType === 'novel';
@@ -1880,8 +1932,20 @@ export function LibraryView({
                       </div>
                     </div>
                   );
-                })}
-            </div>
+                })
+                    )}
+                  </div>
+
+                  <ChapterPaginationFooter
+                    page={safeChapterPage}
+                    totalPages={totalChapterPages}
+                    totalItems={filteredActiveChapters.length}
+                    pageSize={chaptersPerPage}
+                    onPageChange={setChapterPage}
+                  />
+                </>
+              );
+            })()}
           </section>
         )}
 
@@ -1920,7 +1984,7 @@ export function LibraryView({
                 />
               </div>
               <span className="font-mono tabular-nums text-[#A1A1AA]">
-                {(storageInfo.usageBytes / (1024 * 1024)).toFixed(1)} MB used
+                {formatStorageGb(storageInfo.usageBytes)} used
                 {storageInfo.quotaBytes > 0
                   ? ` of ${(storageInfo.quotaBytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
                   : ''}
