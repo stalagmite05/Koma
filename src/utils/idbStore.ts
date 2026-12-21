@@ -166,10 +166,12 @@ async function readAllWithCursor<T>(
  * - Already-persisted unhydrated chapters (`hasPersistedMedia` with empty pages) keep their existing `chapter_media` intact.
  */
 export async function persistLocalSeries(series: Series): Promise<void> {
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openDb();
+    db = await openDb();
+    const activeDb = db;
     const coverData = await urlToBlobIfObjectUrl(series.coverUrl);
-    const hasExternalStore = db.objectStoreNames.contains(STORE_CHAPTER_MEDIA);
+    const hasExternalStore = activeDb.objectStoreNames.contains(STORE_CHAPTER_MEDIA);
 
     const storedChapters: StoredChapter[] = [];
     for (const ch of series.chapters) {
@@ -257,7 +259,7 @@ export async function persistLocalSeries(series: Series): Promise<void> {
           blocks: storedBlocks,
         };
         await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(STORE_CHAPTER_MEDIA, 'readwrite');
+          const tx = activeDb.transaction(STORE_CHAPTER_MEDIA, 'readwrite');
           tx.objectStore(STORE_CHAPTER_MEDIA).put(mediaRecord);
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
@@ -312,14 +314,15 @@ export async function persistLocalSeries(series: Series): Promise<void> {
     };
 
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_SERIES, 'readwrite');
+      const tx = db!.transaction(STORE_SERIES, 'readwrite');
       tx.objectStore(STORE_SERIES).put(record);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
   } catch {
     // Gracefully skip if storage quota is full or IndexedDB is disabled
+  } finally {
+    db?.close();
   }
 }
 
@@ -338,8 +341,9 @@ export async function loadPersistedLocalSeries(): Promise<{
   const customCovers = new Map<string, string>();
   const legacyMigrationIds: string[] = [];
 
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openDb();
+    db = await openDb();
     const storeNames = [STORE_SERIES];
     if (db.objectStoreNames.contains(STORE_COVERS)) {
       storeNames.push(STORE_COVERS);
@@ -351,6 +355,7 @@ export async function loadPersistedLocalSeries(): Promise<{
       getAllFast<{ seriesId: string; blob: Blob }>(tx, STORE_COVERS),
     ]);
     db.close();
+    db = null;
 
     for (const row of coverRows) {
       if (row?.blob) {
@@ -426,6 +431,8 @@ export async function loadPersistedLocalSeries(): Promise<{
     return { seriesList, urlMap, customCovers, legacyMigrationIds };
   } catch {
     return { seriesList: [], urlMap, customCovers, legacyMigrationIds };
+  } finally {
+    db?.close();
   }
 }
 
@@ -522,17 +529,18 @@ export async function loadChapterMedia(
  */
 export async function migrateLegacySeriesMedia(seriesIds: string[]): Promise<void> {
   if (seriesIds.length === 0) return;
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openDb();
-    if (!db.objectStoreNames.contains(STORE_CHAPTER_MEDIA)) {
-      db.close();
+    db = await openDb();
+    const activeDb = db;
+    if (!activeDb.objectStoreNames.contains(STORE_CHAPTER_MEDIA)) {
       return;
     }
 
     for (const seriesId of seriesIds) {
       try {
         const rec = await new Promise<StoredSeriesRecord | undefined>((resolve) => {
-          const tx = db.transaction(STORE_SERIES, 'readonly');
+          const tx = activeDb.transaction(STORE_SERIES, 'readonly');
           const req = tx.objectStore(STORE_SERIES).get(seriesId);
           req.onsuccess = () => resolve(req.result as StoredSeriesRecord | undefined);
           req.onerror = () => resolve(undefined);
@@ -569,7 +577,7 @@ export async function migrateLegacySeriesMedia(seriesIds: string[]): Promise<voi
               blocks: ch.blocks,
             };
             await new Promise<void>((resolve, reject) => {
-              const tx = db.transaction(STORE_CHAPTER_MEDIA, 'readwrite');
+              const tx = activeDb.transaction(STORE_CHAPTER_MEDIA, 'readwrite');
               tx.objectStore(STORE_CHAPTER_MEDIA).put(mediaRec);
               tx.oncomplete = () => resolve();
               tx.onerror = () => reject(tx.error);
@@ -588,7 +596,7 @@ export async function migrateLegacySeriesMedia(seriesIds: string[]): Promise<voi
 
         if (changed) {
           await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(STORE_SERIES, 'readwrite');
+            const tx = activeDb.transaction(STORE_SERIES, 'readwrite');
             tx.objectStore(STORE_SERIES).put({ ...rec, chapters: cleanedChapters });
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
@@ -599,10 +607,10 @@ export async function migrateLegacySeriesMedia(seriesIds: string[]): Promise<voi
       }
       await new Promise((resolve) => window.setTimeout(resolve, 25));
     }
-
-    db.close();
   } catch {
     // Ignore non-fatal background migration failures
+  } finally {
+    db?.close();
   }
 }
 

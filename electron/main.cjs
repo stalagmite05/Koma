@@ -2,6 +2,7 @@ const { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, shell } = requ
 const { autoUpdater } = require('electron-updater');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 const { pathToFileURL } = require('url');
 
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
@@ -501,6 +502,51 @@ function registerIpcHandlers() {
     }
     return { folders, files };
   });
+  ipcMain.handle('koma:stat-watch-file', async (_event, filePath) => {
+    if (typeof filePath !== 'string' || !filePath) {
+      throw new Error('Invalid file path');
+    }
+    const folders = readWatchFolders();
+    const resolved = path.resolve(filePath);
+    if (!folders.some((root) => isPathInside(resolved, root, false))) {
+      throw new Error('File is outside watched manga folders');
+    }
+    const stat = await fs.promises.stat(resolved);
+    return { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) };
+  });
+
+  ipcMain.handle('koma:read-watch-file-range', async (_event, filePath, offset, length) => {
+    if (typeof filePath !== 'string' || !filePath) {
+      throw new Error('Invalid file path');
+    }
+    const folders = readWatchFolders();
+    const resolved = path.resolve(filePath);
+    if (!folders.some((root) => isPathInside(resolved, root, false))) {
+      throw new Error('File is outside watched manga folders');
+    }
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+    const safeLength = Math.min(24 * 1024 * 1024, Math.max(0, Math.floor(Number(length) || 0)));
+    if (safeLength === 0) return new Uint8Array(0);
+    const fh = await fs.promises.open(resolved, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(safeLength);
+      const { bytesRead } = await fh.read(buf, 0, safeLength, safeOffset);
+      return new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+    } finally {
+      await fh.close();
+    }
+  });
+
+  ipcMain.handle('koma:peek-watch-cbz', async (_event, filePath) => {
+    if (typeof filePath !== 'string' || !filePath) return null;
+    const folders = readWatchFolders();
+    const resolved = path.resolve(filePath);
+    if (!folders.some((root) => isPathInside(resolved, root, false))) {
+      return null;
+    }
+    return await peekCbzCoverAndMetaFromDisk(resolved);
+  });
+
   ipcMain.handle('koma:read-watch-file', async (_event, filePath) => {
     if (typeof filePath !== 'string' || !filePath) {
       throw new Error('Invalid file path');
@@ -511,9 +557,152 @@ function registerIpcHandlers() {
     if (!allowed) {
       throw new Error('File is outside watched manga folders');
     }
+    const stat = await fs.promises.stat(resolved);
+    if (stat.size > 256 * 1024 * 1024) {
+      throw new Error('Archive too large for single IPC read; use chunked reader.');
+    }
     const buf = await fs.promises.readFile(resolved);
     return new Uint8Array(buf);
   });
+}
+
+const ZIP_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+async function peekCbzCoverAndMetaFromDisk(filePath) {
+  let fh;
+  try {
+    fh = await fs.promises.open(filePath, 'r');
+    const stat = await fh.stat();
+    const fileSize = stat.size;
+    if (fileSize < 22) return null;
+
+    const tailSize = Math.min(fileSize, 65557);
+    const tailBuf = Buffer.allocUnsafe(tailSize);
+    await fh.read(tailBuf, 0, tailSize, fileSize - tailSize);
+
+    let eocdPos = -1;
+    for (let i = tailSize - 22; i >= 0; i--) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+        const commentLen = tailBuf.readUInt16LE(i + 20);
+        if (i + 22 + commentLen <= tailSize) {
+          eocdPos = i;
+          break;
+        }
+      }
+    }
+    if (eocdPos < 0) return null;
+
+    const totalEntries = tailBuf.readUInt16LE(eocdPos + 10);
+    const cdSize = tailBuf.readUInt32LE(eocdPos + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdPos + 16);
+    if (
+      totalEntries === 0xffff ||
+      cdSize === 0xffffffff ||
+      cdOffset === 0xffffffff ||
+      cdSize <= 0 ||
+      cdSize > 32 * 1024 * 1024 ||
+      cdOffset + cdSize > fileSize
+    ) {
+      return null;
+    }
+
+    const cdBuf = Buffer.allocUnsafe(cdSize);
+    await fh.read(cdBuf, 0, cdSize, cdOffset);
+
+    let cursor = 0;
+    let comicInfoEntry = null;
+    const imageEntries = [];
+
+    while (cursor + 46 <= cdSize) {
+      if (cdBuf.readUInt32LE(cursor) !== 0x02014b50) break;
+      const flags = cdBuf.readUInt16LE(cursor + 8);
+      const method = cdBuf.readUInt16LE(cursor + 10);
+      const compressedSize = cdBuf.readUInt32LE(cursor + 20);
+      const uncompressedSize = cdBuf.readUInt32LE(cursor + 24);
+      const nameLen = cdBuf.readUInt16LE(cursor + 28);
+      const extraLen = cdBuf.readUInt16LE(cursor + 30);
+      const commentLen = cdBuf.readUInt16LE(cursor + 32);
+      const localHeaderOffset = cdBuf.readUInt32LE(cursor + 42);
+
+      if (cursor + 46 + nameLen > cdSize) break;
+      const encoding = (flags & 0x800) !== 0 ? 'utf8' : 'latin1';
+      const name = cdBuf.toString(encoding, cursor + 46, cursor + 46 + nameLen);
+      cursor += 46 + nameLen + extraLen + commentLen;
+
+      if (name.endsWith('/')) continue;
+      if ((flags & 0x1) !== 0) continue; // Skip encrypted entries
+      if (method !== 0 && method !== 8) continue;
+
+      const base = name.split(/[/\\]/).pop() || '';
+      if (!comicInfoEntry && base.toLowerCase() === 'comicinfo.xml' && uncompressedSize <= 2 * 1024 * 1024) {
+        comicInfoEntry = { name, method, compressedSize, localHeaderOffset };
+        continue;
+      }
+
+      const ext = path.extname(name).toLowerCase();
+      if (
+        IMAGE_EXTS.has(ext) &&
+        !name.toLowerCase().includes('__macosx') &&
+        compressedSize > 0 &&
+        compressedSize <= 32 * 1024 * 1024 &&
+        uncompressedSize <= 64 * 1024 * 1024
+      ) {
+        imageEntries.push({ name, method, compressedSize, localHeaderOffset });
+      }
+    }
+
+    const extractEntry = async (entry) => {
+      if (!entry || entry.localHeaderOffset + 30 > fileSize) return null;
+      const localHdr = Buffer.allocUnsafe(30);
+      await fh.read(localHdr, 0, 30, entry.localHeaderOffset);
+      if (localHdr.readUInt32LE(0) !== 0x04034b50) return null;
+      const lNameLen = localHdr.readUInt16LE(26);
+      const lExtraLen = localHdr.readUInt16LE(28);
+      const dataStart = entry.localHeaderOffset + 30 + lNameLen + lExtraLen;
+      if (dataStart + entry.compressedSize > fileSize) return null;
+
+      const compBuf = Buffer.allocUnsafe(entry.compressedSize);
+      await fh.read(compBuf, 0, entry.compressedSize, dataStart);
+      if (entry.method === 0) return compBuf;
+      if (entry.method === 8) return zlib.inflateRawSync(compBuf);
+      return null;
+    };
+
+    let comicInfoXml;
+    if (comicInfoEntry) {
+      try {
+        const xmlBuf = await extractEntry(comicInfoEntry);
+        if (xmlBuf) comicInfoXml = xmlBuf.toString('utf8');
+      } catch {
+        // Ignore malformed ComicInfo
+      }
+    }
+
+    let coverBytes;
+    let coverName;
+    if (imageEntries.length > 0) {
+      imageEntries.sort((a, b) => ZIP_COLLATOR.compare(a.name, b.name));
+      const first = imageEntries[0];
+      try {
+        const imgBuf = await extractEntry(first);
+        if (imgBuf) {
+          coverBytes = new Uint8Array(imgBuf.buffer, imgBuf.byteOffset, imgBuf.byteLength);
+          coverName = first.name;
+        }
+      } catch {
+        // Ignore corrupted cover image entry
+      }
+    }
+
+    if (!comicInfoXml && !coverBytes) return null;
+    return { comicInfoXml, coverBytes, coverName };
+  } catch {
+    return null;
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => {});
+    }
+  }
 }
 
 function createMainWindow() {
@@ -573,6 +762,15 @@ function createMainWindow() {
   });
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    try {
+      const logPath = path.join(app.getPath('userData'), 'crash.log');
+      fs.appendFileSync(
+        logPath,
+        `[${new Date().toISOString()}] render-process-gone: reason=${details.reason} exitCode=${details.exitCode}\n`
+      );
+    } catch {
+      // Ignore log write failure
+    }
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (details.reason === 'clean-exit') return;
     const reasonText =
@@ -602,6 +800,18 @@ function createMainWindow() {
     mainWindow.loadURL('app://koma/index.html');
   }
 }
+
+app.on('child-process-gone', (_event, details) => {
+  try {
+    const logPath = path.join(app.getPath('userData'), 'crash.log');
+    fs.appendFileSync(
+      logPath,
+      `[${new Date().toISOString()}] child-process-gone: type=${details.type} reason=${details.reason} exitCode=${details.exitCode}\n`
+    );
+  } catch {
+    // Ignore log write failure
+  }
+});
 
 process.on('uncaughtException', (err) => {
   try {

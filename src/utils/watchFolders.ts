@@ -4,8 +4,10 @@ import {
   getDesktopWatchFolders,
   isDesktopApp,
   readDesktopWatchFile,
+  readDesktopWatchFileRange,
   removeDesktopWatchFolder,
   scanDesktopWatchFolders,
+  statDesktopWatchFile,
 } from './desktopBridge';
 
 export interface WatchFolderEntry {
@@ -457,22 +459,46 @@ export async function scanWatchFolders(interactive = false): Promise<WatchScanBu
   return { folders, files, supported: true };
 }
 
+const MAX_WATCH_READ_BYTES = 1536 * 1024 * 1024; // 1.5 GB safety guard
+const WATCH_CHUNK_BYTES = 12 * 1024 * 1024; // 12 MB IPC chunk size
+const SINGLE_IPC_READ_LIMIT = 24 * 1024 * 1024;
+
 export async function loadWatchedFileAsFile(
   item: Pick<
     WatchedFileItem,
     'fullPath' | 'name' | 'mtimeMs' | 'isImage' | 'seriesTitle' | 'chapterName'
-  > & { file?: File }
+  > & { file?: File; size?: number }
 ): Promise<File> {
   let file: File;
   if (item.file) {
     file = item.file;
   } else {
-    const bytes = await readDesktopWatchFile(item.fullPath);
-    const bufferCopy = bytes.buffer.slice(
-      bytes.byteOffset,
-      bytes.byteOffset + bytes.byteLength
-    ) as ArrayBuffer;
-    file = new File([bufferCopy], item.name, { lastModified: item.mtimeMs });
+    const stat = await statDesktopWatchFile(item.fullPath);
+    const knownSize = stat?.size ?? item.size ?? 0;
+    if (knownSize > MAX_WATCH_READ_BYTES) {
+      throw new Error(`"${item.name}" is too large to open safely in memory.`);
+    }
+
+    if (knownSize > SINGLE_IPC_READ_LIMIT && stat) {
+      const parts: BlobPart[] = [];
+      for (let offset = 0; offset < knownSize; offset += WATCH_CHUNK_BYTES) {
+        const len = Math.min(WATCH_CHUNK_BYTES, knownSize - offset);
+        const chunk = await readDesktopWatchFileRange(item.fullPath, offset, len);
+        if (chunk.byteLength === 0) break;
+        const copy = new Uint8Array(chunk.byteLength);
+        copy.set(chunk);
+        parts.push(copy);
+        if (offset + WATCH_CHUNK_BYTES < knownSize) {
+          await new Promise((resolve) => window.setTimeout(resolve, 4));
+        }
+      }
+      file = new File(parts, item.name, { lastModified: stat.mtimeMs || item.mtimeMs });
+    } else {
+      const bytes = await readDesktopWatchFile(item.fullPath);
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      file = new File([copy], item.name, { lastModified: item.mtimeMs });
+    }
   }
 
   // Attach webkitRelativePath when nested so image-folder chapter parsing preserves exact chapter names

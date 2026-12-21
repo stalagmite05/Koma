@@ -34,9 +34,14 @@ function mimeFromName(name: string): string {
   return 'image/jpeg';
 }
 
+const MAX_AUTO_PEEK_BYTES = 64 * 1024 * 1024;
+
 export async function peekRarCoverAndMeta(
   file: File
 ): Promise<{ coverBlob?: Blob; comicInfo?: ParsedComicInfo }> {
+  if (file.size > MAX_AUTO_PEEK_BYTES) {
+    return {};
+  }
   const wasmBinary = await getUnrarWasm();
   const data = await file.arrayBuffer();
   const extractor = await createExtractorFromData({ wasmBinary, data });
@@ -74,25 +79,34 @@ export async function peekRarCoverAndMeta(
 }
 
 export async function peekPdfCover(file: File): Promise<Blob | undefined> {
+  if (file.size > MAX_AUTO_PEEK_BYTES) {
+    return undefined;
+  }
   const data = new Uint8Array(await file.arrayBuffer());
-  const pdf = await pdfjsLib.getDocument({ data }).promise;
-  if (pdf.numPages < 1) return undefined;
-  const page = await pdf.getPage(1);
-  const baseViewport = page.getViewport({ scale: 1 });
-  const targetScale = Math.min(1.5, Math.max(0.75, 900 / Math.max(1, baseViewport.width)));
-  const viewport = page.getViewport({ scale: targetScale });
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.round(viewport.width);
-  canvas.height = Math.round(viewport.height);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return undefined;
-  await page.render({ canvas, canvasContext: ctx, viewport }).promise;
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), 'image/webp', 0.85)
-  );
-  canvas.width = 0;
-  canvas.height = 0;
-  return blob ?? undefined;
+  const loadingTask = pdfjsLib.getDocument({ data });
+  try {
+    const pdf = await loadingTask.promise;
+    if (pdf.numPages < 1) return undefined;
+    const page = await pdf.getPage(1);
+    const baseViewport = page.getViewport({ scale: 1 });
+    const targetScale = Math.min(1.5, Math.max(0.75, 900 / Math.max(1, baseViewport.width)));
+    const viewport = page.getViewport({ scale: targetScale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return undefined;
+    await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/webp', 0.85)
+    );
+    canvas.width = 0;
+    canvas.height = 0;
+    page.cleanup?.();
+    return blob ?? undefined;
+  } finally {
+    await loadingTask.destroy().catch(() => {});
+  }
 }
 
 /**
@@ -239,39 +253,47 @@ export async function importPdfFiles(
     const file = sortedFiles[cIdx];
     onProgress?.(`Opening ${file.name}…`);
     const data = new Uint8Array(await file.arrayBuffer());
-    const pdf = await pdfjsLib.getDocument({ data }).promise;
+    const loadingTask = pdfjsLib.getDocument({ data });
     const pages: ComicPage[] = [];
 
-    for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
-      onProgress?.(`Rendering ${file.name} — page ${pageNum} / ${pdf.numPages}…`);
-      const page = await pdf.getPage(pageNum);
-      const baseViewport = page.getViewport({ scale: 1 });
-      const targetScale = Math.min(2.0, Math.max(1.25, 1400 / Math.max(1, baseViewport.width)));
-      const viewport = page.getViewport({ scale: targetScale });
+    try {
+      const pdf = await loadingTask.promise;
+      for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+        onProgress?.(`Rendering ${file.name} — page ${pageNum} / ${pdf.numPages}…`);
+        const page = await pdf.getPage(pageNum);
+        const baseViewport = page.getViewport({ scale: 1 });
+        const targetScale = Math.min(2.0, Math.max(1.25, 1400 / Math.max(1, baseViewport.width)));
+        const viewport = page.getViewport({ scale: targetScale });
 
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(viewport.width);
-      canvas.height = Math.round(viewport.height);
-      const ctx = canvas.getContext('2d');
-      if (!ctx) continue;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(viewport.width);
+        canvas.height = Math.round(viewport.height);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) continue;
 
-      await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+        await page.render({ canvas, canvasContext: ctx, viewport }).promise;
 
-      const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), 'image/webp', 0.9)
-      );
-      if (!blob) continue;
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), 'image/webp', 0.9)
+        );
+        canvas.width = 0;
+        canvas.height = 0;
+        page.cleanup?.();
+        if (!blob) continue;
 
-      const url = URL.createObjectURL(blob);
-      objectUrls.push(url);
-      pages.push({
-        id: nextUniqueId(`pdf-${cIdx}-${pageNum}`),
-        name: `page_${String(pageNum).padStart(3, '0')}.webp`,
-        url,
-        width: canvas.width,
-        height: canvas.height,
-        alt: `${stripExtension(file.name)} page ${pageNum}`,
-      });
+        const url = URL.createObjectURL(blob);
+        objectUrls.push(url);
+        pages.push({
+          id: nextUniqueId(`pdf-${cIdx}-${pageNum}`),
+          name: `page_${String(pageNum).padStart(3, '0')}.webp`,
+          url,
+          width: Math.round(viewport.width),
+          height: Math.round(viewport.height),
+          alt: `${stripExtension(file.name)} page ${pageNum}`,
+        });
+      }
+    } finally {
+      await loadingTask.destroy().catch(() => {});
     }
 
     if (pages.length > 0) {

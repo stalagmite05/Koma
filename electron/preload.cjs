@@ -19,6 +19,10 @@ contextBridge.exposeInMainWorld('komaDesktop', {
   addWatchFolder: () => ipcRenderer.invoke('koma:add-watch-folder'),
   removeWatchFolder: (folderPath) => ipcRenderer.invoke('koma:remove-watch-folder', folderPath),
   scanWatchFolders: () => ipcRenderer.invoke('koma:scan-watch-folders'),
+  statWatchFile: (filePath) => ipcRenderer.invoke('koma:stat-watch-file', filePath),
+  readWatchFileRange: (filePath, offset, length) =>
+    ipcRenderer.invoke('koma:read-watch-file-range', filePath, offset, length),
+  peekWatchCbz: (filePath) => ipcRenderer.invoke('koma:peek-watch-cbz', filePath),
   readWatchFile: (filePath) => ipcRenderer.invoke('koma:read-watch-file', filePath),
   onWatchFolderChanged: (callback) => {
     if (typeof callback !== 'function') return () => {};

@@ -47,6 +47,15 @@ interface KomaDesktopApi {
   addWatchFolder?: () => Promise<DesktopWatchAddResult>;
   removeWatchFolder?: (folderPath: string) => Promise<string[]>;
   scanWatchFolders?: () => Promise<DesktopWatchScanResult>;
+  statWatchFile?: (filePath: string) => Promise<{ size: number; mtimeMs: number }>;
+  readWatchFileRange?: (
+    filePath: string,
+    offset: number,
+    length: number
+  ) => Promise<Uint8Array>;
+  peekWatchCbz?: (
+    filePath: string
+  ) => Promise<{ comicInfoXml?: string; coverBytes?: Uint8Array; coverName?: string } | null>;
   readWatchFile?: (filePath: string) => Promise<Uint8Array>;
   onWatchFolderChanged?: (cb: (payload: { rootDir: string }) => void) => () => void;
 }
@@ -160,6 +169,42 @@ export async function scanDesktopWatchFolders(): Promise<DesktopWatchScanResult>
   const api = getBridge();
   if (!api?.scanWatchFolders) return { folders: [], files: [] };
   return await api.scanWatchFolders();
+}
+
+export async function statDesktopWatchFile(
+  filePath: string
+): Promise<{ size: number; mtimeMs: number } | null> {
+  const api = getBridge();
+  if (!api?.statWatchFile) return null;
+  try {
+    return await api.statWatchFile(filePath);
+  } catch {
+    return null;
+  }
+}
+
+export async function readDesktopWatchFileRange(
+  filePath: string,
+  offset: number,
+  length: number
+): Promise<Uint8Array> {
+  const api = getBridge();
+  if (!api?.readWatchFileRange) {
+    throw new Error('Chunked watch file reading is unavailable.');
+  }
+  return await api.readWatchFileRange(filePath, offset, length);
+}
+
+export async function peekDesktopWatchCbz(
+  filePath: string
+): Promise<{ comicInfoXml?: string; coverBytes?: Uint8Array; coverName?: string } | null> {
+  const api = getBridge();
+  if (!api?.peekWatchCbz) return null;
+  try {
+    return await api.peekWatchCbz(filePath);
+  } catch {
+    return null;
+  }
 }
 
 export async function readDesktopWatchFile(filePath: string): Promise<Uint8Array> {
