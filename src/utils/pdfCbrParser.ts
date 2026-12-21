@@ -1,0 +1,261 @@
+import { createExtractorFromData } from 'node-unrar-js/dist/index.esm.js';
+import unrarWasmUrl from 'node-unrar-js/dist/js/unrar.wasm?url';
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { Chapter, ComicPage, Series } from '../types/reader';
+import { isImageFilename, naturalCompare, stripExtension, type ParsedImportResult } from './cbzParser';
+import { isComicInfoFilename, parseComicInfoXml, type ParsedComicInfo } from './comicInfo';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+let cachedUnrarWasm: ArrayBuffer | null = null;
+
+async function getUnrarWasm(): Promise<ArrayBuffer> {
+  if (cachedUnrarWasm) return cachedUnrarWasm;
+  const res = await fetch(unrarWasmUrl);
+  cachedUnrarWasm = await res.arrayBuffer();
+  return cachedUnrarWasm;
+}
+
+function mimeFromName(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  return 'image/jpeg';
+}
+
+function measureImageDimensions(url: string): Promise<{ width: number; height: number }> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () =>
+      resolve({
+        width: Math.max(1, img.naturalWidth || 900),
+        height: Math.max(1, img.naturalHeight || 1280),
+      });
+    img.onerror = () => resolve({ width: 900, height: 1280 });
+    img.src = url;
+  });
+}
+
+/**
+ * Extracts and naturally sorts images from one or more `.cbr` (RAR) comic archives
+ * using WebAssembly `node-unrar-js` directly in the browser.
+ */
+export async function importCbrFiles(
+  files: File[],
+  onProgress?: (msg: string) => void
+): Promise<ParsedImportResult> {
+  const sortedFiles = [...files].sort((a, b) => naturalCompare(a.name, b.name));
+  const objectUrls: string[] = [];
+  const chapters: Chapter[] = [];
+  let comicInfo: ParsedComicInfo | undefined;
+  onProgress?.('Loading RAR extractor…');
+  const wasmBinary = await getUnrarWasm();
+
+  for (let cIdx = 0; cIdx < sortedFiles.length; cIdx++) {
+    const file = sortedFiles[cIdx];
+    onProgress?.(`Extracting ${file.name} (${cIdx + 1}/${sortedFiles.length})…`);
+    const data = await file.arrayBuffer();
+
+    const extractor = await createExtractorFromData({
+      wasmBinary,
+      data,
+    });
+
+    const list = extractor.getFileList();
+    const allHeaders = [...list.fileHeaders].filter((h) => !h.flags.directory);
+
+    if (!comicInfo) {
+      const xmlHeader = allHeaders.find((h) => isComicInfoFilename(h.name));
+      if (xmlHeader) {
+        const xmlExtracted = extractor.extract({ files: [xmlHeader.name] });
+        for (const item of xmlExtracted.files) {
+          if (item.extraction) {
+            const text = new TextDecoder('utf-8').decode(item.extraction);
+            comicInfo = parseComicInfoXml(text) ?? undefined;
+            break;
+          }
+        }
+      }
+    }
+
+    const fileHeaders = allHeaders.filter((h) => isImageFilename(h.name));
+    fileHeaders.sort((a, b) => naturalCompare(a.name, b.name));
+
+    if (fileHeaders.length === 0) continue;
+
+    const extracted = extractor.extract({
+      files: fileHeaders.map((h) => h.name),
+    });
+
+    const pages: ComicPage[] = [];
+    const extractedEntries: { name: string; bytes: Uint8Array }[] = [];
+
+    for (const item of extracted.files) {
+      if (!item.fileHeader.flags.directory && item.extraction) {
+        extractedEntries.push({
+          name: item.fileHeader.name,
+          bytes: item.extraction,
+        });
+      }
+    }
+
+    extractedEntries.sort((a, b) => naturalCompare(a.name, b.name));
+
+    for (let pIdx = 0; pIdx < extractedEntries.length; pIdx++) {
+      const entry = extractedEntries[pIdx];
+      const copy = new Uint8Array(entry.bytes);
+      const blob = new Blob([copy], { type: mimeFromName(entry.name) });
+      const url = URL.createObjectURL(blob);
+      objectUrls.push(url);
+      const dims = await measureImageDimensions(url);
+      pages.push({
+        id: `cbr-${Date.now()}-${cIdx}-${pIdx}`,
+        name: entry.name.split(/[/\\]/).pop() || entry.name,
+        url,
+        width: dims.width,
+        height: dims.height,
+        alt: `${stripExtension(file.name)} page ${pIdx + 1}`,
+      });
+    }
+
+    if (pages.length > 0) {
+      chapters.push({
+        id: `cbr-ch-${Date.now()}-${cIdx}`,
+        name: stripExtension(file.name).replace(/_/g, ' '),
+        subtitle: 'CBR Archive',
+        contentType: 'images',
+        pages,
+        sourceType: 'cbr',
+      });
+    }
+  }
+
+  if (chapters.length === 0) {
+    for (const u of objectUrls) URL.revokeObjectURL(u);
+    throw new Error('No readable comic images were found inside that .cbr archive.');
+  }
+
+  const title =
+    sortedFiles.length === 1
+      ? stripExtension(sortedFiles[0].name).replace(/[_-]+/g, ' ')
+      : stripExtension(sortedFiles[0].name)
+          .replace(/\s*(ch|chapter|vol|volume|#)?\s*\d+.*$/i, '')
+          .replace(/[_-]+/g, ' ')
+          .trim() || 'CBR Series';
+
+  const finalTitle = comicInfo?.series || comicInfo?.title || title;
+  const series: Series = {
+    id: `cbr-${finalTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`,
+    mediaType: 'comic',
+    title: finalTitle,
+    author: comicInfo?.author || 'Local Library',
+    formatLabel: 'CBR Archive',
+    coverUrl: chapters[0].pages[0].url,
+    chapters,
+    description:
+      comicInfo?.summary ||
+      `${chapters.length} ${chapters.length === 1 ? 'chapter' : 'chapters'} extracted locally from RAR archive.`,
+    isLocal: true,
+    addedAt: Date.now(),
+    defaultDirection: comicInfo?.defaultDirection,
+    volume: comicInfo?.volume,
+  };
+
+  return { series, objectUrls, comicInfo };
+}
+
+/**
+ * Renders PDF comic/manga/light-novel pages into crisp PNG images using `pdfjs-dist`
+ * so they work seamlessly with Vertical Scroll, Single/Double spreads, and Fit Modes.
+ */
+export async function importPdfFiles(
+  files: File[],
+  onProgress?: (msg: string) => void
+): Promise<ParsedImportResult> {
+  const sortedFiles = [...files].sort((a, b) => naturalCompare(a.name, b.name));
+  const objectUrls: string[] = [];
+  const chapters: Chapter[] = [];
+
+  for (let cIdx = 0; cIdx < sortedFiles.length; cIdx++) {
+    const file = sortedFiles[cIdx];
+    onProgress?.(`Opening ${file.name}…`);
+    const data = new Uint8Array(await file.arrayBuffer());
+    const pdf = await pdfjsLib.getDocument({ data }).promise;
+    const pages: ComicPage[] = [];
+
+    for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+      onProgress?.(`Rendering ${file.name} — page ${pageNum} / ${pdf.numPages}…`);
+      const page = await pdf.getPage(pageNum);
+      const baseViewport = page.getViewport({ scale: 1 });
+      const targetScale = Math.min(2.0, Math.max(1.25, 1400 / Math.max(1, baseViewport.width)));
+      const viewport = page.getViewport({ scale: targetScale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(viewport.width);
+      canvas.height = Math.round(viewport.height);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+
+      await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/webp', 0.9)
+      );
+      if (!blob) continue;
+
+      const url = URL.createObjectURL(blob);
+      objectUrls.push(url);
+      pages.push({
+        id: `pdf-${Date.now()}-${cIdx}-${pageNum}`,
+        name: `page_${String(pageNum).padStart(3, '0')}.webp`,
+        url,
+        width: canvas.width,
+        height: canvas.height,
+        alt: `${stripExtension(file.name)} page ${pageNum}`,
+      });
+    }
+
+    if (pages.length > 0) {
+      chapters.push({
+        id: `pdf-ch-${Date.now()}-${cIdx}`,
+        name: stripExtension(file.name).replace(/_/g, ' '),
+        subtitle: `PDF · ${pages.length} pages`,
+        contentType: 'images',
+        pages,
+        sourceType: 'pdf',
+      });
+    }
+  }
+
+  if (chapters.length === 0) {
+    for (const u of objectUrls) URL.revokeObjectURL(u);
+    throw new Error('Could not render any pages from that PDF file.');
+  }
+
+  const title =
+    sortedFiles.length === 1
+      ? stripExtension(sortedFiles[0].name).replace(/[_-]+/g, ' ')
+      : stripExtension(sortedFiles[0].name)
+          .replace(/\s*(ch|chapter|vol|volume|#)?\s*\d+.*$/i, '')
+          .replace(/[_-]+/g, ' ')
+          .trim() || 'PDF Series';
+
+  const series: Series = {
+    id: `pdf-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now()}`,
+    mediaType: 'comic',
+    title,
+    author: 'Local Library',
+    formatLabel: 'PDF Document',
+    coverUrl: chapters[0].pages[0].url,
+    chapters,
+    description: `${chapters.length} ${chapters.length === 1 ? 'document' : 'documents'} rendered locally from PDF.`,
+    isLocal: true,
+    addedAt: Date.now(),
+  };
+
+  return { series, objectUrls };
+}

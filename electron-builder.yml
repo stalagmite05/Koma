@@ -1,0 +1,28 @@
+appId: com.koma.reader
+productName: Koma
+copyright: Koma
+directories:
+  output: release
+  buildResources: public
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+win:
+  icon: public/pwa-512x512.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Koma
+  artifactName: Koma-Setup-${version}.exe
+portable:
+  artifactName: Koma-Portable-${version}.exe

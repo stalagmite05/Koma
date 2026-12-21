@@ -1,0 +1,6 @@
+{
+  "name": "Koma — Manga & Comic Reader",
+  "description": "A distraction-free vertical scroll manga and comic reader with CBZ archive support, adjustable fit modes, chapter tracking, resize-proof bookmarks, and a Windows RustRover starter companion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
