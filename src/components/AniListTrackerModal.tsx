@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   Check,
   ExternalLink,
+  ImageDown,
   Link2,
   Loader2,
   RefreshCw,
@@ -13,6 +14,7 @@ import { Series } from '../types/reader';
 import {
   AniListSearchResult,
   SeriesTrackerInfo,
+  fetchAniListMetadata,
   formatAniListFormat,
   formatAniListStatus,
   searchAniList,
@@ -23,6 +25,7 @@ interface AniListTrackerModalProps {
   tracker?: SeriesTrackerInfo;
   onLinkTracker: (seriesId: string, entry: AniListSearchResult) => void;
   onUnlinkTracker: (seriesId: string) => void;
+  onApplyCover?: (seriesId: string, coverUrl: string) => void;
   onCheckSingleUpdate: (seriesId: string) => Promise<void>;
   onMarkUpdateSeen: (seriesId: string) => void;
   onClose: () => void;
@@ -33,6 +36,7 @@ export function AniListTrackerModal({
   tracker,
   onLinkTracker,
   onUnlinkTracker,
+  onApplyCover,
   onCheckSingleUpdate,
   onMarkUpdateSeen,
   onClose,
@@ -41,6 +45,7 @@ export function AniListTrackerModal({
   const [results, setResults] = useState<AniListSearchResult[]>([]);
   const [searching, setSearching] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [pullingCover, setPullingCover] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
 
@@ -70,6 +75,24 @@ export function AniListTrackerModal({
       setError(err instanceof Error ? err.message : 'Update check failed.');
     } finally {
       setChecking(false);
+    }
+  };
+
+  const handleUseLinkedCover = async () => {
+    if (!tracker || !onApplyCover) return;
+    setError(null);
+    setPullingCover(true);
+    try {
+      const info = await fetchAniListMetadata(tracker.externalId);
+      if (info.coverUrl) {
+        onApplyCover(series.id, info.coverUrl);
+      } else {
+        setError('No cover image found on AniList for this series.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not fetch cover from AniList.');
+    } finally {
+      setPullingCover(false);
     }
   };
 
@@ -161,6 +184,22 @@ export function AniListTrackerModal({
                   <span>{checking ? 'Checking…' : 'Check now'}</span>
                 </button>
 
+                {onApplyCover && (
+                  <button
+                    type="button"
+                    disabled={pullingCover}
+                    onClick={() => void handleUseLinkedCover()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#FDA4AF] bg-[#E11D48]/15 hover:bg-[#E11D48]/25 border border-[#E11D48]/35 rounded-md transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {pullingCover ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <ImageDown className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>Use cover</span>
+                  </button>
+                )}
+
                 {tracker.hasUpdate && (
                   <button
                     type="button"
@@ -249,17 +288,32 @@ export function AniListTrackerModal({
                         {item.chapters ?? '?'} ch · {item.volumes ?? '?'} vol
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onLinkTracker(series.id, item)}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer shrink-0 ${
-                        isCurrent
-                          ? 'bg-white/[0.12] text-white'
-                          : 'bg-[#E11D48] hover:bg-[#BE123C] text-white'
-                      }`}
-                    >
-                      {isCurrent ? 'Linked' : 'Link'}
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onApplyCover && (item.largeCoverUrl || item.coverUrl) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onApplyCover(series.id, (item.largeCoverUrl || item.coverUrl)!)
+                          }
+                          title={`Use cover from ${item.title}`}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-white/[0.12] bg-[#222227] hover:bg-[#2E2E35] text-[#E4E4E7] transition-colors cursor-pointer"
+                        >
+                          <ImageDown className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Cover</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onLinkTracker(series.id, item)}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                          isCurrent
+                            ? 'bg-white/[0.12] text-white'
+                            : 'bg-[#E11D48] hover:bg-[#BE123C] text-white'
+                        }`}
+                      >
+                        {isCurrent ? 'Linked' : 'Link'}
+                      </button>
+                    </div>
                   </div>
                 );
               })}

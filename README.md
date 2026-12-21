@@ -8,9 +8,9 @@ When Koma hits an error or crash, it displays a code like `KOMA-1001` and writes
 
 ### Where to Find `crash.log` (Windows Desktop)
 
-- Press `Win + R`, paste `%AppData%\Koma\crash.log`, and press Enter
+- Press `Win + R` and check `%AppData%\koma-reader\crash.log` or `%AppData%\Koma\crash.log`
   (or open **Settings → Data → Open Storage Folder** inside Koma).
-- On older portable/dev builds, check `%AppData%\koma-reader\crash.log`.
+- Koma writes `[BOOT]` and `[STEP]` lines to `crash.log` on every launch so you can always see the exact last step even if the app closes silently.
 
 Each line in `crash.log` looks like:
 
@@ -32,6 +32,7 @@ Each line in `crash.log` looks like:
 | `KOMA-1006` | Main process uncaught exception | An unhandled JavaScript error occurred inside the desktop main process. | Copy the stack trace line from `crash.log` and report it as a GitHub issue with your Koma version. |
 | `KOMA-1007` | Main process unhandled rejection | An async promise failed without a handler inside the desktop main process. | Copy the line from `crash.log` and report it as a GitHub issue with your Koma version. |
 | `KOMA-1008` | Interface runtime error | A React render error or uncaught error/promise rejection happened in the app UI. | Click **Reload Koma** on the error screen. If it repeats immediately, check `crash.log` for the stack trace and include it in a bug report. |
+| `KOMA-1009` | Previous launch closed unexpectedly | The previous launch closed silently (native crash, GPU driver abort, or force-close) before startup finished, so no JS error dialog could run at the time. | Click **Start Safe Mode** on the recovery popup to pause automatic folder scanning and disable GPU acceleration. Check the shown **Last step** and `crash.log` to identify the exact file or series. |
 
 ---
 

@@ -58,6 +58,8 @@ interface KomaDesktopApi {
   ) => Promise<{ comicInfoXml?: string; coverBytes?: Uint8Array; coverName?: string } | null>;
   readWatchFile?: (filePath: string) => Promise<Uint8Array>;
   logCrashCode?: (code: string, detail?: string) => Promise<void>;
+  setBootStep?: (step: string | null) => Promise<void>;
+  getSafeMode?: () => Promise<boolean>;
   onWatchFolderChanged?: (cb: (payload: { rootDir: string }) => void) => () => void;
 }
 
@@ -223,6 +225,26 @@ export async function logDesktopCrashCode(code: string, detail?: string): Promis
     await api.logCrashCode(code, detail);
   } catch {
     // Never let crash logging trigger another error
+  }
+}
+
+export async function setDesktopBootStep(step: string | null): Promise<void> {
+  const api = getBridge();
+  if (!api?.setBootStep) return;
+  try {
+    await api.setBootStep(step);
+  } catch {
+    // Non-fatal trace write
+  }
+}
+
+export async function getDesktopSafeMode(): Promise<boolean> {
+  const api = getBridge();
+  if (!api?.getSafeMode) return false;
+  try {
+    return Boolean(await api.getSafeMode());
+  } catch {
+    return false;
   }
 }
 

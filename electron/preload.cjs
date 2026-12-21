@@ -25,6 +25,8 @@ contextBridge.exposeInMainWorld('komaDesktop', {
   peekWatchCbz: (filePath) => ipcRenderer.invoke('koma:peek-watch-cbz', filePath),
   readWatchFile: (filePath) => ipcRenderer.invoke('koma:read-watch-file', filePath),
   logCrashCode: (code, detail) => ipcRenderer.invoke('koma:log-crash-code', code, detail),
+  setBootStep: (step) => ipcRenderer.invoke('koma:set-boot-step', step),
+  getSafeMode: () => ipcRenderer.invoke('koma:get-safe-mode'),
   onWatchFolderChanged: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, payload) => callback(payload);

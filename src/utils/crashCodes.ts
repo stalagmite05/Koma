@@ -9,6 +9,7 @@ export type CrashCode =
   | 'KOMA-1006'
   | 'KOMA-1007'
   | 'KOMA-1008'
+  | 'KOMA-1009'
   | 'KOMA-2001'
   | 'KOMA-2002'
   | 'KOMA-2003'
@@ -33,6 +34,7 @@ export const CRASH_CODE_LABELS: Record<CrashCode, string> = {
   'KOMA-1006': 'Main process uncaught exception',
   'KOMA-1007': 'Main process unhandled rejection',
   'KOMA-1008': 'Interface runtime error',
+  'KOMA-1009': 'Previous launch closed unexpectedly',
   'KOMA-2001': 'Launch indexing interrupted',
   'KOMA-2002': 'Watched folder scan failed',
   'KOMA-2003': 'Watched series indexing failed',

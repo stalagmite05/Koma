@@ -9,6 +9,7 @@ export interface AniListSearchResult {
   chapters: number | null;
   volumes: number | null;
   coverUrl?: string;
+  largeCoverUrl?: string;
   siteUrl: string;
   updatedAt?: number;
 }
@@ -48,6 +49,8 @@ query ($search: String, $type: MediaType) {
       }
       coverImage {
         medium
+        large
+        extraLarge
       }
     }
   }
@@ -84,11 +87,12 @@ interface RawAniListMedia {
   siteUrl?: string;
   updatedAt?: number;
   title?: { english?: string | null; romaji?: string | null; native?: string | null };
-  coverImage?: { medium?: string | null };
+  coverImage?: { medium?: string | null; large?: string | null; extraLarge?: string | null };
 }
 
 function mapMedia(m: RawAniListMedia): AniListSearchResult {
   const title = m.title?.english || m.title?.romaji || m.title?.native || `AniList #${m.id}`;
+  const largeCoverUrl = m.coverImage?.extraLarge || m.coverImage?.large || m.coverImage?.medium || undefined;
   return {
     id: m.id,
     title,
@@ -97,7 +101,8 @@ function mapMedia(m: RawAniListMedia): AniListSearchResult {
     status: m.status || 'UNKNOWN',
     chapters: typeof m.chapters === 'number' ? m.chapters : null,
     volumes: typeof m.volumes === 'number' ? m.volumes : null,
-    coverUrl: m.coverImage?.medium || undefined,
+    coverUrl: m.coverImage?.medium || m.coverImage?.large || undefined,
+    largeCoverUrl,
     siteUrl: m.siteUrl || `https://anilist.co/manga/${m.id}`,
     updatedAt: m.updatedAt,
   };

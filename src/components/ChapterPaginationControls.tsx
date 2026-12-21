@@ -25,18 +25,63 @@ export function saveChapterPageSize(size: ChapterPageSize): void {
   }
 }
 
+export type ShelfViewMode = 'grid' | 'list';
+
+const SHELF_PAGE_SIZE_KEY = 'koma_shelf_per_page_v1';
+const SHELF_VIEW_MODE_KEY = 'koma_shelf_view_mode_v1';
+
+export function loadShelfPageSize(): ChapterPageSize {
+  try {
+    const raw = Number(localStorage.getItem(SHELF_PAGE_SIZE_KEY));
+    if (CHAPTER_PAGE_SIZES.includes(raw as ChapterPageSize)) {
+      return raw as ChapterPageSize;
+    }
+  } catch {
+    // Ignore storage read failures
+  }
+  return 25;
+}
+
+export function saveShelfPageSize(size: ChapterPageSize): void {
+  try {
+    localStorage.setItem(SHELF_PAGE_SIZE_KEY, String(size));
+  } catch {
+    // Ignore storage write failures
+  }
+}
+
+export function loadShelfViewMode(): ShelfViewMode {
+  try {
+    const raw = localStorage.getItem(SHELF_VIEW_MODE_KEY);
+    if (raw === 'list' || raw === 'grid') return raw;
+  } catch {
+    // Ignore storage read failures
+  }
+  return 'grid';
+}
+
+export function saveShelfViewMode(mode: ShelfViewMode): void {
+  try {
+    localStorage.setItem(SHELF_VIEW_MODE_KEY, mode);
+  } catch {
+    // Ignore storage write failures
+  }
+}
+
 export function ChapterPageSizePicker({
   pageSize,
   onChange,
+  ariaLabel = 'Chapters per page',
 }: {
   pageSize: ChapterPageSize;
   onChange: (next: ChapterPageSize) => void;
+  ariaLabel?: string;
 }) {
   return (
     <div
       className="inline-flex items-center gap-1 bg-[#0C0C0E] border border-white/[0.09] rounded-md p-0.5"
       role="group"
-      aria-label="Chapters per page"
+      aria-label={ariaLabel}
     >
       <span className="text-[11px] text-[#71717A] px-2 select-none">Per page</span>
       {CHAPTER_PAGE_SIZES.map((size) => {
@@ -81,12 +126,14 @@ export function ChapterPaginationFooter({
   totalItems,
   pageSize,
   onPageChange,
+  itemLabel = 'chapter',
 }: {
   page: number;
   totalPages: number;
   totalItems: number;
   pageSize: ChapterPageSize;
   onPageChange: (nextPage: number) => void;
+  itemLabel?: string;
 }) {
   if (totalItems === 0) return null;
 
@@ -106,7 +153,7 @@ export function ChapterPaginationFooter({
             type="button"
             disabled={page <= 1}
             onClick={() => onPageChange(Math.max(1, page - 1))}
-            aria-label="Previous chapter page"
+            aria-label={`Previous ${itemLabel} page`}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-white/[0.09] bg-[#0C0C0E] text-[#D4D4D8] hover:bg-[#1C1C21] hover:text-white disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
           >
             <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
@@ -141,7 +188,7 @@ export function ChapterPaginationFooter({
             type="button"
             disabled={page >= totalPages}
             onClick={() => onPageChange(Math.min(totalPages, page + 1))}
-            aria-label="Next chapter page"
+            aria-label={`Next ${itemLabel} page`}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-white/[0.09] bg-[#0C0C0E] text-[#D4D4D8] hover:bg-[#1C1C21] hover:text-white disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
           >
             <span>Next</span>

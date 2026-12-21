@@ -8,6 +8,12 @@ const { pathToFileURL } = require('url');
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 const STATE_FILE = 'window-state.json';
 const WATCH_FILE = 'watch-folders.json';
+const BOOT_STATE_FILE = 'boot-state.json';
+const SAFE_MODE_FLAG_FILE = 'safe-mode.json';
+let isSafeModeActive = false;
+let disableGpuPref = false;
+let lastBootStep = 'init';
+let healthyBootTimer = null;
 const ICON_PATH = fs.existsSync(path.join(DIST_DIR, 'pwa-512x512.png'))
   ? path.join(DIST_DIR, 'pwa-512x512.png')
   : path.resolve(__dirname, '..', 'public', 'pwa-512x512.png');
@@ -428,10 +434,12 @@ function setupAutoUpdater() {
     });
   });
 
-  if (app.isPackaged) {
+  if (app.isPackaged && !isSafeModeActive) {
     setTimeout(() => {
+      if (isSafeModeActive) return;
+      setBootStep('auto-updater-check');
       autoUpdater.checkForUpdates().catch(() => {});
-    }, 3500);
+    }, 15000);
   }
 }
 
@@ -500,12 +508,15 @@ function registerIpcHandlers() {
     return updated;
   });
   ipcMain.handle('koma:scan-watch-folders', async () => {
+    setBootStep('ipc:scan-watch-folders:start');
     const folders = readWatchFolders();
     const files = [];
     for (const dir of folders) {
+      setBootStep(`ipc:scan-dir:${dir}`);
       const found = await walkWatchedFolder(dir);
       files.push(...found);
     }
+    setBootStep(`ipc:scan-watch-folders:done (${files.length} files)`);
     return { folders, files };
   });
   ipcMain.handle('koma:stat-watch-file', async (_event, filePath) => {
@@ -537,7 +548,8 @@ function registerIpcHandlers() {
     if (safeLength === 0) return new Uint8Array(0);
     const fh = await fs.promises.open(resolved, 'r');
     try {
-      const buf = Buffer.allocUnsafe(safeLength);
+      setBootStep(`ipc:read-range:${path.basename(resolved)}@${safeOffset}`);
+      const buf = Buffer.alloc(safeLength);
       const { bytesRead } = await fh.read(buf, 0, safeLength, safeOffset);
       return Uint8Array.from(buf.subarray(0, bytesRead));
     } catch (err) {
@@ -556,7 +568,10 @@ function registerIpcHandlers() {
       appendCrashCode('KOMA-2005', `peek-watch-cbz rejected path: ${resolved}`);
       return null;
     }
-    return await peekCbzCoverAndMetaFromDisk(resolved);
+    setBootStep(`ipc:peek-cbz:${path.basename(resolved)}`);
+    const result = await peekCbzCoverAndMetaFromDisk(resolved);
+    setBootStep(`ipc:peek-cbz:done:${path.basename(resolved)}`);
+    return result;
   });
 
   ipcMain.handle('koma:read-watch-file', async (_event, filePath) => {
@@ -576,6 +591,7 @@ function registerIpcHandlers() {
       throw new Error('[KOMA-3001] Archive too large for single IPC read; use chunked reader.');
     }
     try {
+      setBootStep(`ipc:read-file:${path.basename(resolved)} (${stat.size}B)`);
       const buf = await fs.promises.readFile(resolved);
       return new Uint8Array(buf);
     } catch (err) {
@@ -589,6 +605,18 @@ function registerIpcHandlers() {
     const safeDetail = typeof detail === 'string' ? detail.slice(0, 4000) : '';
     appendCrashCode(safeCode, safeDetail);
   });
+
+  ipcMain.handle('koma:set-boot-step', (_event, step) => {
+    if (step === null) {
+      setBootStep('renderer:idle');
+      return;
+    }
+    if (typeof step === 'string' && step.trim().length > 0) {
+      setBootStep(step.slice(0, 300));
+    }
+  });
+
+  ipcMain.handle('koma:get-safe-mode', () => isSafeModeActive);
 }
 
 const ZIP_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -602,8 +630,9 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
     if (fileSize < 22) return null;
 
     const tailSize = Math.min(fileSize, 65557);
-    const tailBuf = Buffer.allocUnsafe(tailSize);
-    await fh.read(tailBuf, 0, tailSize, fileSize - tailSize);
+    const tailBuf = Buffer.alloc(tailSize);
+    const tailRead = await fh.read(tailBuf, 0, tailSize, fileSize - tailSize);
+    if (tailRead.bytesRead < 22) return null;
 
     let eocdPos = -1;
     for (let i = tailSize - 22; i >= 0; i--) {
@@ -631,8 +660,9 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
       return null;
     }
 
-    const cdBuf = Buffer.allocUnsafe(cdSize);
-    await fh.read(cdBuf, 0, cdSize, cdOffset);
+    const cdBuf = Buffer.alloc(cdSize);
+    const cdRead = await fh.read(cdBuf, 0, cdSize, cdOffset);
+    if (cdRead.bytesRead < cdSize) return null;
 
     let cursor = 0;
     let comicInfoEntry = null;
@@ -703,16 +733,18 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
 
     const extractEntry = async (entry) => {
       if (!entry || entry.localHeaderOffset + 30 > fileSize) return null;
-      const localHdr = Buffer.allocUnsafe(30);
-      await fh.read(localHdr, 0, 30, entry.localHeaderOffset);
+      const localHdr = Buffer.alloc(30);
+      const hdrRead = await fh.read(localHdr, 0, 30, entry.localHeaderOffset);
+      if (hdrRead.bytesRead < 30) return null;
       if (localHdr.readUInt32LE(0) !== 0x04034b50) return null;
       const lNameLen = localHdr.readUInt16LE(26);
       const lExtraLen = localHdr.readUInt16LE(28);
       const dataStart = entry.localHeaderOffset + 30 + lNameLen + lExtraLen;
       if (dataStart + entry.compressedSize > fileSize) return null;
 
-      const compBuf = Buffer.allocUnsafe(entry.compressedSize);
-      await fh.read(compBuf, 0, entry.compressedSize, dataStart);
+      const compBuf = Buffer.alloc(entry.compressedSize);
+      const dataRead = await fh.read(compBuf, 0, entry.compressedSize, dataStart);
+      if (dataRead.bytesRead < entry.compressedSize) return null;
       if (entry.method === 0) return compBuf;
       if (entry.method === 8) {
         return zlib.inflateRawSync(compBuf, {
@@ -847,10 +879,29 @@ function createMainWindow() {
     });
   });
 
+  mainWindow.webContents.once('did-finish-load', () => {
+    setBootStep('window:did-finish-load');
+    if (!isSafeModeActive) {
+      setTimeout(() => {
+        if (!isSafeModeActive && mainWindow && !mainWindow.isDestroyed()) {
+          setBootStep('sync-folder-watchers');
+          syncFolderWatchers();
+        }
+      }, 2500);
+    }
+    if (healthyBootTimer) clearTimeout(healthyBootTimer);
+    healthyBootTimer = setTimeout(() => {
+      clearBootState();
+      appendTrace('BOOT', 'startup completed cleanly');
+    }, 15000);
+  });
+
   const devUrl = process.env.ELECTRON_START_URL;
   if (devUrl) {
+    setBootStep('window:loadURL:dev');
     mainWindow.loadURL(devUrl);
   } else {
+    setBootStep('window:loadURL:app');
     mainWindow.loadURL('app://koma/index.html');
   }
 }
@@ -858,14 +909,87 @@ function createMainWindow() {
 let lastCrashPopupAt = 0;
 let crashPopupOpen = false;
 
-function appendCrashCode(code, message) {
+function getCrashLogPath() {
+  const dir = app.getPath('userData');
+  return path.join(dir, 'crash.log');
+}
+
+function appendTrace(tag, message) {
   try {
     const dir = app.getPath('userData');
     fs.mkdirSync(dir, { recursive: true });
-    const logPath = path.join(dir, 'crash.log');
-    fs.appendFileSync(logPath, `[${new Date().toISOString()}] [${code}] ${message}\n`);
+    fs.appendFileSync(getCrashLogPath(), `[${new Date().toISOString()}] [${tag}] ${message}\n`);
   } catch {
     // Ignore log write failure
+  }
+}
+
+function appendCrashCode(code, message) {
+  appendTrace(code, message);
+}
+
+function readBootState() {
+  try {
+    const file = path.join(app.getPath('userData'), BOOT_STATE_FILE);
+    if (!fs.existsSync(file)) return null;
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeBootState(step) {
+  try {
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, BOOT_STATE_FILE),
+      JSON.stringify({
+        step,
+        startedAt: Date.now(),
+        version: app.getVersion(),
+        safeMode: isSafeModeActive,
+      }),
+      'utf8'
+    );
+  } catch {
+    // Ignore non-fatal state write failure
+  }
+}
+
+function clearBootState() {
+  try {
+    const file = path.join(app.getPath('userData'), BOOT_STATE_FILE);
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+function setBootStep(step) {
+  lastBootStep = step;
+  writeBootState(step);
+  appendTrace('STEP', step);
+}
+
+function readSafeModePref() {
+  try {
+    const file = path.join(app.getPath('userData'), SAFE_MODE_FLAG_FILE);
+    if (!fs.existsSync(file)) return { disableGpu: false };
+    return JSON.parse(fs.readFileSync(file, 'utf8')) || { disableGpu: false };
+  } catch {
+    return { disableGpu: false };
+  }
+}
+
+function writeSafeModePref(patch) {
+  try {
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, SAFE_MODE_FLAG_FILE);
+    fs.writeFileSync(file, JSON.stringify({ ...readSafeModePref(), ...patch }), 'utf8');
+  } catch {
+    // Ignore write failure
   }
 }
 
@@ -972,9 +1096,21 @@ process.on('unhandledRejection', (reason) => {
   );
 });
 
+// Read GPU preference before app is ready so hardware acceleration can be disabled cleanly
+try {
+  const pref = readSafeModePref();
+  disableGpuPref = Boolean(pref.disableGpu) || process.argv.includes('--safe-mode');
+  if (disableGpuPref) {
+    app.disableHardwareAcceleration();
+  }
+} catch {
+  // Ignore early preference read failures
+}
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!gotSingleInstanceLock) {
+  appendTrace('BOOT', 'exiting: another Koma instance holds single-instance lock');
   app.quit();
 } else {
   app.on('second-instance', () => {
@@ -984,13 +1120,74 @@ if (!gotSingleInstanceLock) {
     }
   });
 
-  app.whenReady().then(() => {
+  app.on('before-quit', () => {
+    if (healthyBootTimer) clearTimeout(healthyBootTimer);
+    clearBootState();
+    appendTrace('EXIT', 'before-quit');
+  });
+
+  app.on('will-quit', () => {
+    clearBootState();
+    appendTrace('EXIT', 'will-quit');
+  });
+
+  app.on('quit', (_event, exitCode) => {
+    appendTrace('EXIT', `quit exitCode=${exitCode}`);
+  });
+
+  app.whenReady().then(async () => {
     app.setAppUserModelId('com.koma.reader');
     Menu.setApplicationMenu(null);
+
+    const logPath = getCrashLogPath();
+    appendTrace(
+      'BOOT',
+      `Koma v${app.getVersion()} starting (platform=${process.platform} arch=${process.arch} electron=${process.versions.electron} userData=${app.getPath('userData')})`
+    );
+
+    const previousBoot = readBootState();
+    if (process.argv.includes('--safe-mode')) {
+      isSafeModeActive = true;
+    } else if (previousBoot) {
+      const prevStep = previousBoot.step || 'unknown';
+      appendCrashCode('KOMA-1009', `Previous launch closed unexpectedly at step="${prevStep}"`);
+      try {
+        const res = await dialog.showMessageBox({
+          type: 'warning',
+          title: 'Koma Crash Recovery (KOMA-1009)',
+          message: '[KOMA-1009] Koma closed unexpectedly on the previous launch.',
+          detail:
+            `Last step before closing: ${prevStep}\n` +
+            `Log file: ${logPath}\n\n` +
+            `Start in Safe Mode to pause automatic folder scanning and disable GPU acceleration so Koma stays open.`,
+          buttons: ['Start Safe Mode', 'Open Log Folder', 'Continue Normally'],
+          defaultId: 0,
+        });
+        if (res.response === 1) {
+          void shell.openPath(app.getPath('userData'));
+          isSafeModeActive = true;
+        } else if (res.response === 0) {
+          isSafeModeActive = true;
+          writeSafeModePref({ disableGpu: true });
+          if (!disableGpuPref) {
+            appendTrace('BOOT', 'relaunching with --safe-mode to disable GPU acceleration');
+            clearBootState();
+            app.relaunch({ args: [...process.argv.slice(1), '--safe-mode'] });
+            app.exit(0);
+            return;
+          }
+        } else {
+          writeSafeModePref({ disableGpu: false });
+        }
+      } catch {
+        isSafeModeActive = true;
+      }
+    }
+
+    setBootStep(isSafeModeActive ? 'boot:safe-mode' : 'boot:normal');
     registerAppProtocol();
     registerIpcHandlers();
     setupAutoUpdater();
-    syncFolderWatchers();
     createMainWindow();
 
     app.on('activate', () => {
@@ -1001,6 +1198,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on('window-all-closed', () => {
+    appendTrace('EXIT', 'window-all-closed');
     for (const watcher of activeWatchers.values()) {
       try {
         watcher.close();

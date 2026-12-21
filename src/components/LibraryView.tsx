@@ -12,7 +12,9 @@ import {
   GripVertical,
   HardDrive,
   Heart,
+  LayoutGrid,
   Link2,
+  List,
   ListChecks,
   ListPlus,
   Pencil,
@@ -42,8 +44,13 @@ import {
   ChapterPageSize,
   ChapterPageSizePicker,
   ChapterPaginationFooter,
+  ShelfViewMode,
   loadChapterPageSize,
+  loadShelfPageSize,
+  loadShelfViewMode,
   saveChapterPageSize,
+  saveShelfPageSize,
+  saveShelfViewMode,
 } from './ChapterPaginationControls';
 
 interface LibraryViewProps {
@@ -216,6 +223,9 @@ export function LibraryView({
   const [chaptersPerPage, setChaptersPerPage] = useState<ChapterPageSize>(() =>
     loadChapterPageSize()
   );
+  const [shelfPage, setShelfPage] = useState(1);
+  const [shelfPerPage, setShelfPerPage] = useState<ChapterPageSize>(() => loadShelfPageSize());
+  const [shelfViewMode, setShelfViewMode] = useState<ShelfViewMode>(() => loadShelfViewMode());
   const [renamingChapterId, setRenamingChapterId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteChapterId, setConfirmDeleteChapterId] = useState<string | null>(null);
@@ -229,6 +239,10 @@ export function LibraryView({
     setChapterPage(1);
     setChaptersPerPage(loadChapterPageSize());
   }, [selectedSeriesId, chapterQuery]);
+
+  useEffect(() => {
+    setShelfPage(1);
+  }, [mediaFilter, statusFilter, tagFilter, collectionFilter, searchQuery, sortMode]);
 
   useEffect(() => {
     return () => {
@@ -497,6 +511,14 @@ export function LibraryView({
 
     return list;
   }, [seriesList, mediaFilter, statusFilter, tagFilter, collectionFilter, searchQuery, seriesMetaMap, sortMode, progressMap]);
+
+  const totalShelfPages = Math.max(1, Math.ceil(filteredSeries.length / shelfPerPage));
+  const safeShelfPage = Math.min(shelfPage, totalShelfPages);
+  const shelfPageStart = (safeShelfPage - 1) * shelfPerPage;
+  const paginatedShelfSeries = useMemo(
+    () => filteredSeries.slice(shelfPageStart, shelfPageStart + shelfPerPage),
+    [filteredSeries, shelfPageStart, shelfPerPage]
+  );
 
   const hasDraggedFiles = (dt: DataTransfer) => Array.from(dt.types).includes('Files');
 
@@ -1058,10 +1080,63 @@ export function LibraryView({
                 </option>
               ))}
             </select>
+
+            <div className="flex flex-wrap items-center gap-2 ml-auto">
+              <ChapterPageSizePicker
+                pageSize={shelfPerPage}
+                ariaLabel="Series per page"
+                onChange={(next) => {
+                  setShelfPerPage(next);
+                  saveShelfPageSize(next);
+                  setShelfPage(1);
+                }}
+              />
+              <div
+                className="inline-flex items-center gap-0.5 bg-[#0C0C0E] border border-white/[0.09] rounded-md p-0.5"
+                role="group"
+                aria-label="Shelf view mode"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShelfViewMode('grid');
+                    saveShelfViewMode('grid');
+                  }}
+                  aria-pressed={shelfViewMode === 'grid'}
+                  aria-label="Grid view"
+                  title="Grid view"
+                  className={`p-1.5 rounded transition-colors cursor-pointer ${
+                    shelfViewMode === 'grid'
+                      ? 'bg-[#E11D48] text-white'
+                      : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShelfViewMode('list');
+                    saveShelfViewMode('list');
+                  }}
+                  aria-pressed={shelfViewMode === 'list'}
+                  aria-label="List view"
+                  title="List view"
+                  className={`p-1.5 rounded transition-colors cursor-pointer ${
+                    shelfViewMode === 'list'
+                      ? 'bg-[#E11D48] text-white'
+                      : 'text-[#A1A1AA] hover:text-white hover:bg-white/[0.06]'
+                  }`}
+                >
+                  <List className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
           </div>
 
+          {shelfViewMode === 'grid' ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-6">
-            {filteredSeries.map((series) => {
+            {paginatedShelfSeries.map((series) => {
               const status = computeSeriesCompletion(series);
               const meta = seriesMetaMap[series.id];
               const isFavorite = Boolean(meta?.favorite);
@@ -1356,36 +1431,347 @@ export function LibraryView({
               );
             })}
 
-            {/* Add Local Files Dropzone Card */}
-            <div className="flex flex-col gap-3">
-              <div className="aspect-[3/4] rounded-md border border-dashed border-white/[0.18] hover:border-[#E11D48]/70 bg-[#141417]/70 p-5 flex flex-col items-center justify-center text-center gap-4 transition-colors">
-                <Upload className="w-6 h-6 text-[#A1A1AA]" aria-hidden="true" />
-                <div className="space-y-1">
-                  <p className="text-sm font-medium text-[#F4F4F5]">Add to shelf</p>
-                  <p className="text-xs text-[#71717A] leading-relaxed">
-                    .cbz, .cbr, .pdf, .epub, .txt, .md, or folders. Reads ComicInfo.xml.
-                  </p>
-                </div>
-                <div className="w-full space-y-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={onPickFiles}
-                    className="w-full px-3 py-2 text-xs font-medium text-white bg-[#27272A] hover:bg-[#3F3F46] rounded-md transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    Select files
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onPickFolder}
-                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-[#A1A1AA] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Open image folder</span>
-                  </button>
+            {/* Add Local Files Dropzone Card (shown on last page or when empty) */}
+            {(filteredSeries.length === 0 || safeShelfPage === totalShelfPages) && (
+              <div className="flex flex-col gap-3">
+                <div className="aspect-[3/4] rounded-md border border-dashed border-white/[0.18] hover:border-[#E11D48]/70 bg-[#141417]/70 p-5 flex flex-col items-center justify-center text-center gap-4 transition-colors">
+                  <Upload className="w-6 h-6 text-[#A1A1AA]" aria-hidden="true" />
+                  <div className="space-y-1">
+                    <p className="text-sm font-medium text-[#F4F4F5]">Add to shelf</p>
+                    <p className="text-xs text-[#71717A] leading-relaxed">
+                      .cbz, .cbr, .pdf, .epub, .txt, .md, or folders. Reads ComicInfo.xml.
+                    </p>
+                  </div>
+                  <div className="w-full space-y-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={onPickFiles}
+                      className="w-full px-3 py-2 text-xs font-medium text-white bg-[#27272A] hover:bg-[#3F3F46] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Select files
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onPickFolder}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-[#A1A1AA] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Open image folder</span>
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
           </div>
+          ) : (
+            <div className="space-y-2">
+              {paginatedShelfSeries.map((series) => {
+                const status = computeSeriesCompletion(series);
+                const meta = seriesMetaMap[series.id];
+                const isFavorite = Boolean(meta?.favorite);
+                const tracker = meta?.tracker;
+                const counts = getSeriesWordAndPageCounts(series.chapters);
+                const newChapterDelta =
+                  tracker?.hasUpdate &&
+                  tracker.latestChapters !== null &&
+                  tracker.knownChapters !== null &&
+                  tracker.latestChapters > tracker.knownChapters
+                    ? tracker.latestChapters - tracker.knownChapters
+                    : 0;
+                const isSelected = activeSeries?.id === series.id;
+                const coverTarget = resolveCoverTarget(series);
+                const coverHint = coverTarget.chapter
+                  ? coverTarget.source === 'bookmark'
+                    ? `Double-click to open bookmarked ${coverTarget.chapter.name} (${
+                        coverTarget.chapter.contentType === 'novel'
+                          ? `¶${coverTarget.pageIndex + 1}`
+                          : `page ${coverTarget.pageIndex + 1}`
+                      })`
+                    : coverTarget.source === 'progress'
+                      ? `Double-click to resume ${coverTarget.chapter.name} (${
+                          coverTarget.chapter.contentType === 'novel'
+                            ? `¶${coverTarget.pageIndex + 1}`
+                            : `page ${coverTarget.pageIndex + 1}`
+                        })`
+                      : `Double-click to open ${coverTarget.chapter.name}`
+                  : 'Double-click to open';
+
+                return (
+                  <div
+                    key={series.id}
+                    onDragOver={(e) => {
+                      if (dragChapterIdx !== null || !hasDraggedFiles(e.dataTransfer)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsDragging(false);
+                      if (dragTargetSeriesId !== series.id) setDragTargetSeriesId(series.id);
+                    }}
+                    onDragLeave={(e) => {
+                      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                      if (dragTargetSeriesId === series.id) setDragTargetSeriesId(null);
+                    }}
+                    onDrop={(e) => {
+                      if (dragChapterIdx !== null || !hasDraggedFiles(e.dataTransfer)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setDragTargetSeriesId(null);
+                      setIsDragging(false);
+                      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                        onAppendChapters(series.id, e.dataTransfer.files);
+                      }
+                    }}
+                    className={`group flex flex-wrap sm:flex-nowrap items-center gap-4 p-3 rounded-md bg-[#141417] transition-all ${
+                      dragTargetSeriesId === series.id
+                        ? 'ring-2 ring-dashed ring-[#E11D48] bg-[#E11D48]/[0.06]'
+                        : isSelected
+                          ? 'ring-1 ring-[#E11D48] bg-[#18181B]'
+                          : 'border border-white/[0.08] hover:border-white/[0.2] hover:bg-[#18181B]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedSeriesId(series.id);
+                        if (clickTimerRef.current !== null) {
+                          window.clearTimeout(clickTimerRef.current);
+                        }
+                        clickTimerRef.current = window.setTimeout(() => {
+                          onOpenOverview(series);
+                          clickTimerRef.current = null;
+                        }, 210);
+                      }}
+                      onDoubleClick={() => {
+                        if (clickTimerRef.current !== null) {
+                          window.clearTimeout(clickTimerRef.current);
+                          clickTimerRef.current = null;
+                        }
+                        if (!coverTarget.chapter) return;
+                        onOpenChapter(
+                          series.id,
+                          coverTarget.chapter.id,
+                          coverTarget.pageIndex,
+                          coverTarget.pageRatio
+                        );
+                      }}
+                      title={`Click for overview · ${coverHint} · Drop chapter files here`}
+                      className="flex items-center gap-4 flex-1 min-w-0 text-left cursor-pointer select-none"
+                    >
+                      <div className="relative w-12 h-16 aspect-[3/4] shrink-0 overflow-hidden rounded bg-[#0C0C0E] border border-white/[0.08]">
+                        <img
+                          src={series.coverUrl}
+                          alt={`${series.title} cover`}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          decoding="async"
+                          draggable={false}
+                          className="w-full h-full object-cover"
+                        />
+                        {dragTargetSeriesId === series.id && (
+                          <div className="absolute inset-0 bg-[#0C0C0E]/85 flex items-center justify-center">
+                            <FilePlus2 className="w-4 h-4 text-[#E11D48]" aria-hidden="true" />
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="text-sm font-semibold text-[#F4F4F5] group-hover:text-white truncate">
+                            {series.title}
+                          </span>
+                          {(meta?.rating ?? 0) > 0 && (
+                            <span className="inline-flex items-center gap-0.5 text-amber-400 font-mono text-[11px] shrink-0">
+                              <Star className="w-3 h-3 fill-amber-400" aria-hidden="true" />
+                              {meta?.rating}
+                            </span>
+                          )}
+                          {tracker?.hasUpdate && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#E11D48] text-white text-[10px] font-semibold shrink-0">
+                              <RefreshCw className="w-2.5 h-2.5" aria-hidden="true" />
+                              <span>{newChapterDelta > 0 ? `+${newChapterDelta} ch` : 'Update'}</span>
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="text-xs text-[#A1A1AA] truncate flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          <span>{STATUS_LABEL[meta?.status ?? ReadingStatus.PlanToRead]}</span>
+                          <span aria-hidden="true" className="text-[#52525B]">·</span>
+                          <span>{series.formatLabel}</span>
+                          <span aria-hidden="true" className="text-[#52525B]">·</span>
+                          <span className="font-mono tabular-nums">
+                            {series.chapters.length} ch
+                          </span>
+                          {counts.isNovel && counts.words > 0 && (
+                            <>
+                              <span aria-hidden="true" className="text-[#52525B]">·</span>
+                              <span className="font-mono tabular-nums text-[#71717A]">
+                                {counts.words.toLocaleString()} words · ~{counts.pages.toLocaleString()} pp
+                              </span>
+                            </>
+                          )}
+                          {meta?.tags && meta.tags.length > 0 && (
+                            <>
+                              <span aria-hidden="true" className="text-[#52525B]">·</span>
+                              <span className="text-[#71717A] truncate">
+                                {meta.tags.join(', ')}
+                              </span>
+                            </>
+                          )}
+                        </p>
+
+                        <div className="flex items-center gap-2.5 max-w-xs pt-0.5">
+                          <div className="h-[2px] flex-1 bg-white/[0.1] overflow-hidden rounded-full">
+                            <div
+                              className="h-full bg-[#E11D48]"
+                              style={{ width: `${status.pct}%` }}
+                            />
+                          </div>
+                          <span className="text-[11px] font-mono tabular-nums text-[#71717A] shrink-0">
+                            {status.pct}%
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+
+                    <div className="flex items-center gap-1 shrink-0 ml-auto">
+                      <button
+                        type="button"
+                        onClick={() => onToggleFavorite(series.id)}
+                        aria-pressed={isFavorite}
+                        aria-label={
+                          isFavorite
+                            ? `Remove ${series.title} from favorites`
+                            : `Add ${series.title} to favorites`
+                        }
+                        title={isFavorite ? 'Unfavorite' : 'Mark as favorite'}
+                        className={`p-2 rounded-md transition-colors cursor-pointer ${
+                          isFavorite
+                            ? 'bg-[#E11D48]/15 text-[#E11D48]'
+                            : 'text-[#A1A1AA] hover:text-white hover:bg-[#27272A]'
+                        }`}
+                      >
+                        <Heart
+                          className={`w-3.5 h-3.5 ${isFavorite ? 'fill-[#E11D48]' : ''}`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onToggleUpNext(series.id)}
+                        aria-pressed={Boolean(meta?.upNext)}
+                        aria-label={
+                          meta?.upNext
+                            ? `Remove ${series.title} from Up Next`
+                            : `Add ${series.title} to Up Next`
+                        }
+                        title={meta?.upNext ? 'In Up Next queue' : 'Add to Up Next queue'}
+                        className={`p-2 rounded-md transition-colors cursor-pointer ${
+                          meta?.upNext
+                            ? 'bg-[#E11D48]/15 text-[#FDA4AF]'
+                            : 'text-[#A1A1AA] hover:text-white hover:bg-[#27272A]'
+                        }`}
+                      >
+                        {meta?.upNext ? (
+                          <ListChecks className="w-3.5 h-3.5 text-[#E11D48]" aria-hidden="true" />
+                        ) : (
+                          <ListPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenTracker(series)}
+                        title={
+                          tracker
+                            ? `Linked to AniList: ${tracker.title}`
+                            : 'Track updates on AniList'
+                        }
+                        aria-label={`Track ${series.title} on AniList`}
+                        className={`p-2 rounded-md transition-colors cursor-pointer ${
+                          tracker?.hasUpdate
+                            ? 'bg-[#E11D48] text-white'
+                            : tracker
+                              ? 'text-[#FDA4AF] hover:text-white hover:bg-[#27272A]'
+                              : 'text-[#A1A1AA] hover:text-white hover:bg-[#27272A]'
+                        }`}
+                      >
+                        <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onEditSeries(series)}
+                        title="Edit status, tags, notes & cover"
+                        aria-label={`Edit ${series.title}`}
+                        className="p-2 rounded-md text-[#A1A1AA] hover:text-white hover:bg-[#27272A] transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      {confirmDeleteCardId === series.id ? (
+                        <div className="flex items-center gap-1 bg-[#0C0C0E] border border-[#E11D48]/50 rounded-md p-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDeleteSeries(series.id);
+                              setConfirmDeleteCardId(null);
+                            }}
+                            className="px-2 py-1 text-[10px] font-semibold rounded bg-[#E11D48] hover:bg-[#BE123C] text-white cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteCardId(null)}
+                            className="px-1.5 py-1 text-[10px] text-[#A1A1AA] hover:text-white cursor-pointer"
+                          >
+                            No
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCardId(series.id)}
+                          title="Delete series"
+                          aria-label={`Delete ${series.title}`}
+                          className="p-2 rounded-md text-[#A1A1AA] hover:text-white hover:bg-[#E11D48] transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {(filteredSeries.length === 0 || safeShelfPage === totalShelfPages) && (
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-md border border-dashed border-white/[0.18] hover:border-[#E11D48]/70 bg-[#141417]/70 px-4 py-3.5 transition-colors">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Upload className="w-5 h-5 text-[#A1A1AA] shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-[#F4F4F5]">Add to shelf</p>
+                      <p className="text-xs text-[#71717A] truncate">
+                        .cbz, .cbr, .pdf, .epub, .txt, .md, or folders. Reads ComicInfo.xml.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={onPickFiles}
+                      className="px-3 py-1.5 text-xs font-medium text-white bg-[#27272A] hover:bg-[#3F3F46] rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Select files
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onPickFolder}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#A1A1AA] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Open image folder</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {filteredSeries.length === 0 && (
             <div className="py-10 text-center space-y-2 border border-white/[0.06] rounded-md bg-[#141417]/40">
@@ -1395,6 +1781,17 @@ export function LibraryView({
                   : 'No series match your current filters.'}
               </p>
             </div>
+          )}
+
+          {filteredSeries.length > 0 && (
+            <ChapterPaginationFooter
+              page={safeShelfPage}
+              totalPages={totalShelfPages}
+              totalItems={filteredSeries.length}
+              pageSize={shelfPerPage}
+              itemLabel="series"
+              onPageChange={setShelfPage}
+            />
           )}
         </section>
 

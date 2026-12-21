@@ -6,6 +6,7 @@ import {
   ImagePlus,
   Loader2,
   RotateCcw,
+  Search,
   Star,
   Trash2,
   X,
@@ -16,7 +17,11 @@ import {
   Series,
   SeriesMeta,
 } from '../types/reader';
-import { fetchAniListMetadata } from '../utils/anilist';
+import {
+  AniListSearchResult,
+  fetchAniListMetadata,
+  searchAniList,
+} from '../utils/anilist';
 
 export interface SeriesEditPatch {
   status: ReadingStatus;
@@ -68,6 +73,10 @@ export function SeriesEditModal({
   const [confirmReset, setConfirmReset] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [pullingAniList, setPullingAniList] = useState(false);
+  const [pullingCover, setPullingCover] = useState(false);
+  const [showCoverPicker, setShowCoverPicker] = useState(false);
+  const [coverResults, setCoverResults] = useState<AniListSearchResult[]>([]);
+  const [coverSearchError, setCoverSearchError] = useState<string | null>(null);
   const [pullStatus, setPullStatus] = useState<string | null>(null);
   const coverInputRef = useRef<HTMLInputElement | null>(null);
   const appendInputRef = useRef<HTMLInputElement | null>(null);
@@ -113,6 +122,44 @@ export function SeriesEditModal({
       setPullStatus(err instanceof Error ? err.message : 'Unable to fetch AniList info');
     } finally {
       setPullingAniList(false);
+    }
+  };
+
+  const handlePullAniListCover = async () => {
+    setPullStatus(null);
+    setCoverSearchError(null);
+    if (meta.tracker) {
+      setPullingCover(true);
+      try {
+        const info = await fetchAniListMetadata(meta.tracker.externalId);
+        if (info.coverUrl) {
+          setCoverUrlInput(info.coverUrl);
+          setPullStatus('Cover pulled from AniList. Save Details to apply.');
+        } else {
+          setPullStatus('No cover image found on AniList for this entry.');
+        }
+      } catch (err) {
+        setPullStatus(err instanceof Error ? err.message : 'Unable to fetch AniList cover');
+      } finally {
+        setPullingCover(false);
+      }
+      return;
+    }
+
+    const q = (title.trim() || series.title).trim();
+    if (!q) return;
+    setShowCoverPicker(true);
+    setPullingCover(true);
+    try {
+      const items = await searchAniList(q, series.mediaType);
+      setCoverResults(items.filter((i) => Boolean(i.largeCoverUrl || i.coverUrl)));
+      if (items.length === 0) {
+        setCoverSearchError(`No AniList matches found for "${q}".`);
+      }
+    } catch (err) {
+      setCoverSearchError(err instanceof Error ? err.message : 'Could not reach AniList.');
+    } finally {
+      setPullingCover(false);
     }
   };
 
@@ -244,6 +291,19 @@ export function SeriesEditModal({
                 <ImagePlus className="w-3 h-3" aria-hidden="true" />
                 <span>Upload</span>
               </button>
+              <button
+                type="button"
+                disabled={pullingCover}
+                onClick={() => void handlePullAniListCover()}
+                className="w-full inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-[#FDA4AF] bg-[#E11D48]/15 hover:bg-[#E11D48]/25 border border-[#E11D48]/30 rounded transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {pullingCover ? (
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Search className="w-3 h-3" aria-hidden="true" />
+                )}
+                <span>AniList</span>
+              </button>
             </div>
 
             <div className="flex-1 w-full space-y-3.5">
@@ -341,7 +401,7 @@ export function SeriesEditModal({
                 </div>
               </div>
 
-              {meta.tracker && (
+              {meta.tracker ? (
                 <div className="flex flex-wrap items-center gap-2 pt-0.5">
                   <button
                     type="button"
@@ -360,9 +420,71 @@ export function SeriesEditModal({
                     <span className="text-[11px] text-[#A1A1AA]">{pullStatus}</span>
                   )}
                 </div>
+              ) : (
+                pullStatus && (
+                  <p className="text-[11px] text-[#A1A1AA]">{pullStatus}</p>
+                )
               )}
             </div>
           </div>
+
+          {showCoverPicker && (
+            <div className="rounded-lg border border-white/[0.1] bg-[#18181B] p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium text-[#E4E4E7]">
+                  Pick a cover from AniList
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowCoverPicker(false)}
+                  className="text-[11px] text-[#A1A1AA] hover:text-white cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+              {pullingCover && (
+                <div className="flex items-center gap-2 text-xs text-[#A1A1AA] py-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  <span>Searching AniList…</span>
+                </div>
+              )}
+              {coverSearchError && (
+                <p className="text-xs text-rose-300">{coverSearchError}</p>
+              )}
+              {!pullingCover && coverResults.length > 0 && (
+                <div className="grid grid-cols-4 sm:grid-cols-6 gap-2.5">
+                  {coverResults.slice(0, 6).map((item) => {
+                    const chosen = item.largeCoverUrl || item.coverUrl || '';
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setCoverUrlInput(chosen);
+                          setShowCoverPicker(false);
+                          setPullStatus(`Selected cover from "${item.title}". Save Details to apply.`);
+                        }}
+                        className="group text-left space-y-1 cursor-pointer focus:outline-none"
+                        title={`Use cover from ${item.title}`}
+                      >
+                        <div className="aspect-[3/4] rounded overflow-hidden bg-[#0C0C0E] border border-white/[0.08] group-hover:border-[#E11D48] transition-colors">
+                          <img
+                            src={item.coverUrl || chosen}
+                            alt={item.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                        <p className="text-[10px] text-[#A1A1AA] group-hover:text-white truncate">
+                          {item.title}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           <label className="block space-y-1.5">
             <span className="text-xs font-medium text-[#A1A1AA]">Description / Synopsis</span>

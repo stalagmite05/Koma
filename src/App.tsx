@@ -21,9 +21,11 @@ import { StorageExplorerModal } from './components/StorageExplorerModal';
 import { TopBar } from './components/TopBar';
 import {
   DesktopUpdateStatus,
+  getDesktopSafeMode,
   installDesktopUpdate,
   isDesktopApp,
   peekDesktopWatchCbz,
+  setDesktopBootStep,
   subscribeDesktopUpdateStatus,
   subscribeWatchFolderChanged,
 } from './utils/desktopBridge';
@@ -1670,6 +1672,33 @@ export default function App() {
     [showToast]
   );
 
+  const handleApplyCoverUrl = useCallback(
+    (seriesId: string, coverUrl: string) => {
+      const clean = coverUrl.trim();
+      if (!clean) return;
+      setSeriesMetaMap((prev) => {
+        const existing = prev[seriesId] ?? {
+          seriesId,
+          status: ReadingStatus.PlanToRead,
+          tags: [],
+          notes: '',
+          favorite: false,
+          updatedAt: Date.now(),
+        };
+        return {
+          ...prev,
+          [seriesId]: {
+            ...existing,
+            coverUrlOverride: clean,
+            updatedAt: Date.now(),
+          },
+        };
+      });
+      showToast('Cover updated from AniList');
+    },
+    [showToast]
+  );
+
   const processImportedFiles = useCallback(
     async (files: FileList | File[]) => {
       const list = Array.from(files);
@@ -2194,6 +2223,7 @@ export default function App() {
                 title: group.title,
                 startedAt: Date.now(),
               });
+              void setDesktopBootStep(`indexing:${group.title}`);
 
               const normalizedGroupTitle = normalizeMatchKey(group.title);
               const preExistingSeries = seriesListRef.current.find(
@@ -2377,6 +2407,7 @@ export default function App() {
           }
         } finally {
           setIndexingBreadcrumb(null);
+          void setDesktopBootStep(null);
           flushSeriesUiBatch(true);
           if (firstCreatedSeries) {
             const targetFallback = firstCreatedSeries;
@@ -2485,9 +2516,13 @@ export default function App() {
     let active = true;
     let startupScanTimer: number | null = null;
 
-    void listWatchFolders().then((folders) => {
+    void Promise.all([listWatchFolders(), getDesktopSafeMode()]).then(([folders, safeMode]) => {
       if (!active) return;
       setWatchFolders(folders);
+      if (safeMode) {
+        showToast('Safe Mode active — automatic launch scan paused (use Scan Now to run manually)');
+        return;
+      }
       if (folders.length > 0) {
         startupScanTimer = window.setTimeout(() => {
           if (active) {
@@ -2508,7 +2543,7 @@ export default function App() {
       }
       unsubscribe();
     };
-  }, [isLocalHydrated, scanAndAutoImportWatchFolders]);
+  }, [isLocalHydrated, scanAndAutoImportWatchFolders, showToast]);
 
   const handleAppendChapters = useCallback(
     async (seriesId: string, files: FileList) => {
@@ -3163,6 +3198,7 @@ export default function App() {
           tracker={seriesMetaMap[trackingSeries.id]?.tracker}
           onLinkTracker={handleLinkTracker}
           onUnlinkTracker={handleUnlinkTracker}
+          onApplyCover={handleApplyCoverUrl}
           onCheckSingleUpdate={handleCheckSingleUpdate}
           onMarkUpdateSeen={handleMarkUpdateSeen}
           onClose={() => setTrackingSeriesId(null)}
