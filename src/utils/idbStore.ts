@@ -1,4 +1,5 @@
 import { Chapter, ComicPage, NovelBlock, Series, WatchChapterSource } from '../types/reader';
+import { reportCrashCode } from './crashCodes';
 
 const DB_NAME = 'koma_reader_library_v1';
 const DB_VERSION = 2;
@@ -319,7 +320,8 @@ export async function persistLocalSeries(series: Series): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-  } catch {
+  } catch (err) {
+    reportCrashCode('KOMA-4001', `persistLocalSeries (${series.title}): ${err instanceof Error ? err.message : err}`);
     // Gracefully skip if storage quota is full or IndexedDB is disabled
   } finally {
     db?.close();
@@ -429,7 +431,8 @@ export async function loadPersistedLocalSeries(): Promise<{
     });
 
     return { seriesList, urlMap, customCovers, legacyMigrationIds };
-  } catch {
+  } catch (err) {
+    reportCrashCode('KOMA-4002', err);
     return { seriesList: [], urlMap, customCovers, legacyMigrationIds };
   } finally {
     db?.close();
@@ -517,7 +520,8 @@ export async function loadChapterMedia(
     });
 
     return { pages, blocks, objectUrls };
-  } catch {
+  } catch (err) {
+    reportCrashCode('KOMA-4003', `loadChapterMedia (${seriesId}/${chapterId}): ${err instanceof Error ? err.message : err}`);
     return null;
   }
 }

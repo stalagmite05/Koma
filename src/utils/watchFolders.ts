@@ -9,6 +9,7 @@ import {
   scanDesktopWatchFolders,
   statDesktopWatchFile,
 } from './desktopBridge';
+import { reportCrashCode } from './crashCodes';
 
 export interface WatchFolderEntry {
   id: string;
@@ -30,9 +31,88 @@ export interface WatchScanBundle {
 }
 
 const WATCH_IMPORTED_STORAGE_KEY = 'koma_watch_imported_v1';
+const WATCH_INDEX_BREADCRUMB_KEY = 'koma_indexing_breadcrumb_v1';
+const WATCH_SKIPPED_SERIES_KEY = 'koma_watch_skip_v1';
 const BROWSER_HANDLES_DB = 'koma-watch-handles-v1';
 const BROWSER_HANDLES_STORE = 'handles';
 const BROWSER_HANDLES_KEY = 'folders';
+
+export interface IndexingBreadcrumb {
+  seriesKey: string;
+  title: string;
+  startedAt: number;
+}
+
+export function loadIndexingBreadcrumb(): IndexingBreadcrumb | null {
+  try {
+    const raw = localStorage.getItem(WATCH_INDEX_BREADCRUMB_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.seriesKey === 'string' && typeof parsed.title === 'string') {
+      return parsed as IndexingBreadcrumb;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function setIndexingBreadcrumb(info: IndexingBreadcrumb | null): void {
+  try {
+    if (!info) {
+      localStorage.removeItem(WATCH_INDEX_BREADCRUMB_KEY);
+    } else {
+      localStorage.setItem(WATCH_INDEX_BREADCRUMB_KEY, JSON.stringify(info));
+    }
+  } catch {
+    // Ignore localStorage failures
+  }
+}
+
+export function loadSkippedWatchSeries(): Record<string, { title: string; skippedAt: number }> {
+  try {
+    const raw = localStorage.getItem(WATCH_SKIPPED_SERIES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, { title: string; skippedAt: number }>;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+export function markWatchSeriesSkipped(seriesKey: string, title: string): void {
+  if (!seriesKey) return;
+  try {
+    const current = loadSkippedWatchSeries();
+    current[seriesKey] = { title, skippedAt: Date.now() };
+    localStorage.setItem(WATCH_SKIPPED_SERIES_KEY, JSON.stringify(current));
+  } catch {
+    // Ignore localStorage failures
+  }
+}
+
+export function clearSkippedWatchSeries(rootId?: string): void {
+  try {
+    if (!rootId) {
+      localStorage.removeItem(WATCH_SKIPPED_SERIES_KEY);
+      return;
+    }
+    const current = loadSkippedWatchSeries();
+    const desktopPrefix = `watch::${rootId}`;
+    const browserPrefix = `watch-browser::${rootId}`;
+    const next: Record<string, { title: string; skippedAt: number }> = {};
+    for (const [key, val] of Object.entries(current)) {
+      if (key.startsWith(desktopPrefix) || key.startsWith(browserPrefix)) continue;
+      next[key] = val;
+    }
+    localStorage.setItem(WATCH_SKIPPED_SERIES_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore localStorage failures
+  }
+}
 
 const ARCHIVE_BOOK_EXTS = new Set([
   '.cbz',
@@ -476,7 +556,8 @@ export async function loadWatchedFileAsFile(
     const stat = await statDesktopWatchFile(item.fullPath);
     const knownSize = stat?.size ?? item.size ?? 0;
     if (knownSize > MAX_WATCH_READ_BYTES) {
-      throw new Error(`"${item.name}" is too large to open safely in memory.`);
+      reportCrashCode('KOMA-3001', `${item.name} (${knownSize} bytes)`);
+      throw new Error(`[KOMA-3001] "${item.name}" is too large to open safely in memory.`);
     }
 
     if (knownSize > SINGLE_IPC_READ_LIMIT && stat) {

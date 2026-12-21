@@ -307,19 +307,24 @@ function syncFolderWatchers() {
 
   for (const dir of folders) {
     if (activeWatchers.has(dir) || !fs.existsSync(dir)) continue;
+    const resolvedDir = path.resolve(dir);
+    // Avoid recursive OS-wide filesystem watchers on full drive roots (e.g. C:\, D:\, /)
+    if (path.parse(resolvedDir).root === resolvedDir) continue;
     try {
-      const watcher = fs.watch(dir, { recursive: true }, (_eventType, filename) => {
+      const watcher = fs.watch(resolvedDir, { recursive: true }, (_eventType, filename) => {
         if (typeof filename === 'string') {
           const ext = path.extname(filename).toLowerCase();
           if (TEMP_DOWNLOAD_EXTS.has(ext)) return;
         }
         notifyWatchChange(dir);
       });
-      watcher.on('error', () => {
+      watcher.on('error', (err) => {
+        appendCrashCode('KOMA-2004', `fs.watch error on ${resolvedDir}: ${err?.message || err}`);
         activeWatchers.delete(dir);
       });
       activeWatchers.set(dir, watcher);
-    } catch {
+    } catch (err) {
+      appendCrashCode('KOMA-2004', `fs.watch failed on ${resolvedDir}: ${err?.message || err}`);
       // Recursive fs.watch may fail on unsupported network mounts; manual/startup scan still works.
     }
   }
@@ -412,10 +417,11 @@ function setupAutoUpdater() {
 
   autoUpdater.on('error', (err) => {
     const raw = err instanceof Error ? err.message : 'Unable to check for updates';
+    appendCrashCode('KOMA-5001', raw);
     const message =
       raw.includes('404') || raw.includes('releases.atom')
-        ? 'Cannot read GitHub Releases (404). Make sure the stalagmite05/Koma repo is Public on GitHub.'
-        : raw.split('\n')[0].slice(0, 140);
+        ? '[KOMA-5001] Cannot read GitHub Releases (404). Make sure the stalagmite05/Koma repo is Public on GitHub.'
+        : `[KOMA-5001] ${raw.split('\n')[0].slice(0, 140)}`;
     sendUpdateStatus({
       state: 'error',
       message,
@@ -509,7 +515,8 @@ function registerIpcHandlers() {
     const folders = readWatchFolders();
     const resolved = path.resolve(filePath);
     if (!folders.some((root) => isPathInside(resolved, root, false))) {
-      throw new Error('File is outside watched manga folders');
+      appendCrashCode('KOMA-2005', `stat-watch-file rejected path: ${resolved}`);
+      throw new Error('[KOMA-2005] File is outside watched manga folders');
     }
     const stat = await fs.promises.stat(resolved);
     return { size: stat.size, mtimeMs: Math.round(stat.mtimeMs) };
@@ -517,12 +524,13 @@ function registerIpcHandlers() {
 
   ipcMain.handle('koma:read-watch-file-range', async (_event, filePath, offset, length) => {
     if (typeof filePath !== 'string' || !filePath) {
-      throw new Error('Invalid file path');
+      throw new Error('[KOMA-3003] Invalid file path');
     }
     const folders = readWatchFolders();
     const resolved = path.resolve(filePath);
     if (!folders.some((root) => isPathInside(resolved, root, false))) {
-      throw new Error('File is outside watched manga folders');
+      appendCrashCode('KOMA-2005', `read-watch-file-range rejected path: ${resolved}`);
+      throw new Error('[KOMA-2005] File is outside watched manga folders');
     }
     const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const safeLength = Math.min(24 * 1024 * 1024, Math.max(0, Math.floor(Number(length) || 0)));
@@ -531,7 +539,10 @@ function registerIpcHandlers() {
     try {
       const buf = Buffer.allocUnsafe(safeLength);
       const { bytesRead } = await fh.read(buf, 0, safeLength, safeOffset);
-      return new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+      return Uint8Array.from(buf.subarray(0, bytesRead));
+    } catch (err) {
+      appendCrashCode('KOMA-3003', `range read failed (${resolved}): ${err?.message || err}`);
+      throw err;
     } finally {
       await fh.close();
     }
@@ -542,6 +553,7 @@ function registerIpcHandlers() {
     const folders = readWatchFolders();
     const resolved = path.resolve(filePath);
     if (!folders.some((root) => isPathInside(resolved, root, false))) {
+      appendCrashCode('KOMA-2005', `peek-watch-cbz rejected path: ${resolved}`);
       return null;
     }
     return await peekCbzCoverAndMetaFromDisk(resolved);
@@ -549,20 +561,33 @@ function registerIpcHandlers() {
 
   ipcMain.handle('koma:read-watch-file', async (_event, filePath) => {
     if (typeof filePath !== 'string' || !filePath) {
-      throw new Error('Invalid file path');
+      throw new Error('[KOMA-3003] Invalid file path');
     }
     const folders = readWatchFolders();
     const resolved = path.resolve(filePath);
     const allowed = folders.some((root) => isPathInside(resolved, root, false));
     if (!allowed) {
-      throw new Error('File is outside watched manga folders');
+      appendCrashCode('KOMA-2005', `read-watch-file rejected path: ${resolved}`);
+      throw new Error('[KOMA-2005] File is outside watched manga folders');
     }
     const stat = await fs.promises.stat(resolved);
     if (stat.size > 256 * 1024 * 1024) {
-      throw new Error('Archive too large for single IPC read; use chunked reader.');
+      appendCrashCode('KOMA-3001', `read-watch-file > 256 MB: ${resolved} (${stat.size} bytes)`);
+      throw new Error('[KOMA-3001] Archive too large for single IPC read; use chunked reader.');
     }
-    const buf = await fs.promises.readFile(resolved);
-    return new Uint8Array(buf);
+    try {
+      const buf = await fs.promises.readFile(resolved);
+      return new Uint8Array(buf);
+    } catch (err) {
+      appendCrashCode('KOMA-3003', `read-watch-file failed (${resolved}): ${err?.message || err}`);
+      throw err;
+    }
+  });
+
+  ipcMain.handle('koma:log-crash-code', (_event, code, detail) => {
+    const safeCode = typeof code === 'string' && /^KOMA-\d{4}$/.test(code) ? code : 'KOMA-1008';
+    const safeDetail = typeof detail === 'string' ? detail.slice(0, 4000) : '';
+    appendCrashCode(safeCode, safeDetail);
   });
 }
 
@@ -632,10 +657,29 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
       if (name.endsWith('/')) continue;
       if ((flags & 0x1) !== 0) continue; // Skip encrypted entries
       if (method !== 0 && method !== 8) continue;
+      if (
+        compressedSize === 0xffffffff ||
+        uncompressedSize === 0xffffffff ||
+        localHeaderOffset === 0xffffffff
+      ) {
+        continue;
+      }
 
       const base = name.split(/[/\\]/).pop() || '';
-      if (!comicInfoEntry && base.toLowerCase() === 'comicinfo.xml' && uncompressedSize <= 2 * 1024 * 1024) {
-        comicInfoEntry = { name, method, compressedSize, localHeaderOffset };
+      if (
+        !comicInfoEntry &&
+        base.toLowerCase() === 'comicinfo.xml' &&
+        compressedSize > 0 &&
+        compressedSize <= 4 * 1024 * 1024 &&
+        uncompressedSize <= 4 * 1024 * 1024
+      ) {
+        comicInfoEntry = {
+          name,
+          method,
+          compressedSize,
+          localHeaderOffset,
+          maxOutputLength: 4 * 1024 * 1024,
+        };
         continue;
       }
 
@@ -647,7 +691,13 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
         compressedSize <= 32 * 1024 * 1024 &&
         uncompressedSize <= 64 * 1024 * 1024
       ) {
-        imageEntries.push({ name, method, compressedSize, localHeaderOffset });
+        imageEntries.push({
+          name,
+          method,
+          compressedSize,
+          localHeaderOffset,
+          maxOutputLength: 64 * 1024 * 1024,
+        });
       }
     }
 
@@ -664,7 +714,11 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
       const compBuf = Buffer.allocUnsafe(entry.compressedSize);
       await fh.read(compBuf, 0, entry.compressedSize, dataStart);
       if (entry.method === 0) return compBuf;
-      if (entry.method === 8) return zlib.inflateRawSync(compBuf);
+      if (entry.method === 8) {
+        return zlib.inflateRawSync(compBuf, {
+          maxOutputLength: entry.maxOutputLength || 64 * 1024 * 1024,
+        });
+      }
       return null;
     };
 
@@ -686,7 +740,7 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
       try {
         const imgBuf = await extractEntry(first);
         if (imgBuf) {
-          coverBytes = new Uint8Array(imgBuf.buffer, imgBuf.byteOffset, imgBuf.byteLength);
+          coverBytes = Uint8Array.from(imgBuf);
           coverName = first.name;
         }
       } catch {
@@ -696,7 +750,8 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
 
     if (!comicInfoXml && !coverBytes) return null;
     return { comicInfoXml, coverBytes, coverName };
-  } catch {
+  } catch (err) {
+    appendCrashCode('KOMA-3002', `CBZ peek failed (${filePath}): ${err?.message || err}`);
     return null;
   } finally {
     if (fh) {
@@ -761,36 +816,35 @@ function createMainWindow() {
     }
   });
 
+  mainWindow.on('unresponsive', () => {
+    appendCrashCode('KOMA-1004', 'BrowserWindow became unresponsive');
+    showNativeCrashPopup(
+      'KOMA-1004',
+      'Koma window stopped responding while processing a large file or folder.',
+      { primaryLabel: 'Reload Koma', secondaryLabel: 'Wait', onPrimary: 'reload' }
+    );
+  });
+
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
-    try {
-      const logPath = path.join(app.getPath('userData'), 'crash.log');
-      fs.appendFileSync(
-        logPath,
-        `[${new Date().toISOString()}] render-process-gone: reason=${details.reason} exitCode=${details.exitCode}\n`
-      );
-    } catch {
-      // Ignore log write failure
-    }
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const code =
+      details.reason === 'oom'
+        ? 'KOMA-1001'
+        : details.reason === 'crashed'
+        ? 'KOMA-1002'
+        : 'KOMA-1003';
+    appendCrashCode(code, `render-process-gone: reason=${details.reason} exitCode=${details.exitCode}`);
     if (details.reason === 'clean-exit') return;
     const reasonText =
       details.reason === 'oom'
         ? 'Koma ran out of memory while processing a large file or folder.'
-        : `Koma renderer stopped (${details.reason}).`;
-    dialog
-      .showMessageBox(mainWindow, {
-        type: 'warning',
-        title: 'Koma Window Interrupted',
-        message: reasonText,
-        buttons: ['Reload Koma', 'Close'],
-        defaultId: 0,
-      })
-      .then((res) => {
-        if (res.response === 0 && mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.reload();
-        }
-      })
-      .catch(() => {});
+        : `Koma renderer stopped (${details.reason}, exit ${details.exitCode}).`;
+    showNativeCrashPopup(code, reasonText, {
+      primaryLabel: 'Reload Koma',
+      secondaryLabel: 'Close',
+      onPrimary: 'reload',
+      onSecondary: 'close',
+      bypassThrottle: true,
+    });
   });
 
   const devUrl = process.env.ELECTRON_START_URL;
@@ -801,34 +855,121 @@ function createMainWindow() {
   }
 }
 
-app.on('child-process-gone', (_event, details) => {
+let lastCrashPopupAt = 0;
+let crashPopupOpen = false;
+
+function appendCrashCode(code, message) {
   try {
-    const logPath = path.join(app.getPath('userData'), 'crash.log');
-    fs.appendFileSync(
-      logPath,
-      `[${new Date().toISOString()}] child-process-gone: type=${details.type} reason=${details.reason} exitCode=${details.exitCode}\n`
-    );
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    const logPath = path.join(dir, 'crash.log');
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] [${code}] ${message}\n`);
   } catch {
     // Ignore log write failure
   }
+}
+
+function showNativeCrashPopup(code, reasonText, options = {}) {
+  const now = Date.now();
+  if (!options.bypassThrottle && (crashPopupOpen || now - lastCrashPopupAt < 5000)) {
+    return;
+  }
+  if (crashPopupOpen) return;
+
+  const detail =
+    `Crash Code: ${code}\n` +
+    `Look up ${code} in README.md on GitHub for troubleshooting steps.\n` +
+    `Details were saved to crash.log in your Koma data folder.`;
+
+  if (!app.isReady()) {
+    try {
+      dialog.showErrorBox(`Koma Error (${code})`, `${reasonText}\n\n${detail}`);
+    } catch {
+      // Ignore dialog errors during early boot
+    }
+    return;
+  }
+
+  lastCrashPopupAt = now;
+  crashPopupOpen = true;
+  const primaryLabel = options.primaryLabel || 'OK';
+  const secondaryLabel = options.secondaryLabel;
+  const buttons = secondaryLabel
+    ? [primaryLabel, 'Open Log Folder', secondaryLabel]
+    : [primaryLabel, 'Open Log Folder'];
+
+  const showPromise =
+    mainWindow && !mainWindow.isDestroyed()
+      ? dialog.showMessageBox(mainWindow, {
+          type: 'warning',
+          title: `Koma Crash (${code})`,
+          message: `[${code}] ${reasonText}`,
+          detail,
+          buttons,
+          defaultId: 0,
+        })
+      : dialog.showMessageBox({
+          type: 'warning',
+          title: `Koma Crash (${code})`,
+          message: `[${code}] ${reasonText}`,
+          detail,
+          buttons,
+          defaultId: 0,
+        });
+
+  showPromise
+    .then((res) => {
+      if (res.response === 1) {
+        try {
+          const dir = app.getPath('userData');
+          fs.mkdirSync(dir, { recursive: true });
+          void shell.openPath(dir);
+        } catch {
+          // Ignore open path errors
+        }
+      } else if (res.response === 0 && options.onPrimary === 'reload') {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.reload();
+        }
+      } else if (secondaryLabel && res.response === 2 && options.onSecondary === 'close') {
+        app.quit();
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      crashPopupOpen = false;
+    });
+}
+
+app.on('child-process-gone', (_event, details) => {
+  appendCrashCode(
+    'KOMA-1005',
+    `child-process-gone: type=${details.type} reason=${details.reason} exitCode=${details.exitCode}`
+  );
+  if (details.reason === 'clean-exit') return;
+  showNativeCrashPopup(
+    'KOMA-1005',
+    `A Koma background helper process stopped (${details.type}: ${details.reason}, exit ${details.exitCode}).`,
+    { primaryLabel: 'Continue' }
+  );
 });
 
 process.on('uncaughtException', (err) => {
-  try {
-    const logPath = path.join(app.getPath('userData'), 'crash.log');
-    fs.appendFileSync(logPath, `[${new Date().toISOString()}] uncaughtException: ${err?.stack || err}\n`);
-  } catch {
-    // Ignore log write failure
-  }
+  appendCrashCode('KOMA-1006', `uncaughtException: ${err?.stack || err}`);
+  showNativeCrashPopup(
+    'KOMA-1006',
+    `An unexpected error occurred in Koma's main process: ${err?.message || err}`,
+    { primaryLabel: 'Continue', secondaryLabel: 'Close', onSecondary: 'close', bypassThrottle: true }
+  );
 });
 
 process.on('unhandledRejection', (reason) => {
-  try {
-    const logPath = path.join(app.getPath('userData'), 'crash.log');
-    fs.appendFileSync(logPath, `[${new Date().toISOString()}] unhandledRejection: ${reason}\n`);
-  } catch {
-    // Ignore log write failure
-  }
+  appendCrashCode('KOMA-1007', `unhandledRejection: ${reason}`);
+  showNativeCrashPopup(
+    'KOMA-1007',
+    `An unhandled background error occurred: ${reason instanceof Error ? reason.message : String(reason)}`,
+    { primaryLabel: 'Continue' }
+  );
 });
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();

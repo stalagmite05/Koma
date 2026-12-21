@@ -1,6 +1,8 @@
 import {createRoot} from 'react-dom/client';
 import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
+import {AppErrorBoundary} from './components/AppErrorBoundary';
+import {reportCrashCode} from './utils/crashCodes';
 import './index.css';
 
 const isDesktopApp = Boolean(
@@ -20,4 +22,17 @@ if (isDesktopApp) {
   });
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+window.addEventListener('error', (event) => {
+  const target = event.error ?? event.message;
+  reportCrashCode('KOMA-1008', target);
+});
+
+window.addEventListener('unhandledrejection', (event) => {
+  reportCrashCode('KOMA-1008', event.reason);
+});
+
+createRoot(document.getElementById('root')!).render(
+  <AppErrorBoundary>
+    <App />
+  </AppErrorBoundary>,
+);

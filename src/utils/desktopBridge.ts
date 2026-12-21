@@ -57,6 +57,7 @@ interface KomaDesktopApi {
     filePath: string
   ) => Promise<{ comicInfoXml?: string; coverBytes?: Uint8Array; coverName?: string } | null>;
   readWatchFile?: (filePath: string) => Promise<Uint8Array>;
+  logCrashCode?: (code: string, detail?: string) => Promise<void>;
   onWatchFolderChanged?: (cb: (payload: { rootDir: string }) => void) => () => void;
 }
 
@@ -213,6 +214,16 @@ export async function readDesktopWatchFile(filePath: string): Promise<Uint8Array
     throw new Error('Watch file reading is only available in the desktop app.');
   }
   return await api.readWatchFile(filePath);
+}
+
+export async function logDesktopCrashCode(code: string, detail?: string): Promise<void> {
+  const api = getBridge();
+  if (!api?.logCrashCode) return;
+  try {
+    await api.logCrashCode(code, detail);
+  } catch {
+    // Never let crash logging trigger another error
+  }
 }
 
 export function subscribeWatchFolderChanged(

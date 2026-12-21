@@ -24,6 +24,7 @@ contextBridge.exposeInMainWorld('komaDesktop', {
     ipcRenderer.invoke('koma:read-watch-file-range', filePath, offset, length),
   peekWatchCbz: (filePath) => ipcRenderer.invoke('koma:peek-watch-cbz', filePath),
   readWatchFile: (filePath) => ipcRenderer.invoke('koma:read-watch-file', filePath),
+  logCrashCode: (code, detail) => ipcRenderer.invoke('koma:log-crash-code', code, detail),
   onWatchFolderChanged: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, payload) => callback(payload);

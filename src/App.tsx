@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AniListTrackerModal } from './components/AniListTrackerModal';
 import { AniListUserImportModal } from './components/AniListUserImportModal';
 import { BrowseView } from './components/BrowseView';
+import { CrashPopup } from './components/CrashPopup';
 import { LibraryView } from './components/LibraryView';
 import { NovelReaderView } from './components/NovelReaderView';
 import { OfflineIndicator } from './components/PWAInstallButton';
@@ -26,18 +27,24 @@ import {
   subscribeDesktopUpdateStatus,
   subscribeWatchFolderChanged,
 } from './utils/desktopBridge';
+import { reportCrashCode, withCrashCode } from './utils/crashCodes';
 import {
   WatchFolderEntry,
   WatchedFileItem,
   addWatchFolder,
   buildWatchFingerprint,
+  clearSkippedWatchSeries,
   clearWatchFingerprintsForRoot,
   listWatchFolders,
   loadImportedWatchMap,
+  loadIndexingBreadcrumb,
+  loadSkippedWatchSeries,
   loadWatchedFileAsFile,
   markWatchFilesImported,
+  markWatchSeriesSkipped,
   removeWatchFolder,
   scanWatchFolders,
+  setIndexingBreadcrumb,
   supportsWatchFolders,
 } from './utils/watchFolders';
 import {
@@ -72,7 +79,6 @@ import {
   importLocalFiles,
   naturalCompare,
   nextUniqueId,
-  peekZipCoverAndMeta,
 } from './utils/cbzParser';
 import { parseComicInfoXml, type ParsedComicInfo } from './utils/comicInfo';
 import {
@@ -87,8 +93,6 @@ import { importLightNovelFiles } from './utils/novelParser';
 import {
   importCbrFiles,
   importPdfFiles,
-  peekPdfCover,
-  peekRarCoverAndMeta,
 } from './utils/pdfCbrParser';
 import {
   ProgressMap,
@@ -151,6 +155,48 @@ function applySeriesMeta(series: Series, meta?: SeriesMeta): Series {
 
 function normalizeMatchKey(value: string): string {
   return value.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+async function downscaleCoverBlob(blob: Blob, maxWidth = 420): Promise<Blob> {
+  if (typeof document === 'undefined') return blob;
+  const maxHeight = Math.round(maxWidth * 1.6);
+
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(blob);
+      const { width, height } = bitmap;
+      if (width <= 0 || height <= 0) return blob;
+      if (width <= maxWidth && height <= maxHeight && blob.size <= 350 * 1024) {
+        return blob;
+      }
+      const scale = Math.min(1, maxWidth / width, maxHeight / height);
+      const targetW = Math.max(1, Math.round(width * scale));
+      const targetH = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return blob;
+      ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+      const resized = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((out) => resolve(out), 'image/webp', 0.82)
+      );
+      canvas.width = 0;
+      canvas.height = 0;
+      return resized && resized.size > 0 ? resized : blob;
+    } catch {
+      return blob;
+    } finally {
+      try {
+        bitmap?.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  return blob;
 }
 
 function mergeDuplicateLocalSeries(
@@ -656,7 +702,8 @@ export default function App() {
           } else {
             const media = await loadChapterMedia(seriesId, chapterId);
             if (!media || (media.pages.length === 0 && !(media.blocks && media.blocks.length > 0))) {
-              showToast(`Could not load "${chapter.name}" from saved storage.`);
+              reportCrashCode('KOMA-4003', `Missing chapter media: ${seriesId}/${chapterId} (${chapter.name})`);
+              showToast(withCrashCode('KOMA-4003', `Could not load "${chapter.name}" from saved storage.`));
               return null;
             }
             objectUrls = media.objectUrls;
@@ -691,6 +738,33 @@ export default function App() {
             }
           }
 
+          let lazyCoverUrl: string | undefined;
+          const targetSeriesNow = seriesListRef.current.find((s) => s.id === seriesId);
+          const needsCoverUpgrade =
+            Boolean(targetSeriesNow) &&
+            (!targetSeriesNow?.coverUrl ||
+              targetSeriesNow.coverUrl.startsWith('data:image/svg+xml')) &&
+            hydratedChapter.pages.length > 0 &&
+            Boolean(hydratedChapter.pages[0]?.url);
+          if (needsCoverUpgrade) {
+            try {
+              const firstUrl = hydratedChapter.pages[0].url;
+              const resp = await fetch(firstUrl);
+              const rawBlob = await resp.blob();
+              const thumbBlob = await downscaleCoverBlob(rawBlob, 420);
+              const thumbFile = new File([thumbBlob], 'cover.webp', {
+                type: thumbBlob.type || 'image/webp',
+              });
+              const oldCustom = customCoverUrlsRef.current.get(seriesId);
+              if (oldCustom) URL.revokeObjectURL(oldCustom);
+              lazyCoverUrl = URL.createObjectURL(thumbFile);
+              customCoverUrlsRef.current.set(seriesId, lazyCoverUrl);
+              void persistCustomCover(seriesId, thumbFile);
+            } catch {
+              // Best-effort cover generation only
+            }
+          }
+
           const evictedSet = new Set(
             evictedTargets.map((t) => `${t.seriesId}::${t.chapterId}`)
           );
@@ -703,8 +777,10 @@ export default function App() {
                 touchesTarget && !s.defaultDirection && extractedDirection
                   ? extractedDirection
                   : s.defaultDirection;
+              const nextCover = touchesTarget && lazyCoverUrl ? lazyCoverUrl : s.coverUrl;
               return {
                 ...s,
+                coverUrl: nextCover,
                 defaultDirection: nextDirection,
                 chapters: s.chapters.map((c) => {
                   if (s.id === seriesId && c.id === chapterId) return hydratedChapter;
@@ -726,10 +802,14 @@ export default function App() {
           setSeriesList(applyChapterUpdates);
           return hydratedChapter;
         } catch (err) {
+          reportCrashCode('KOMA-3004', `Chapter "${chapter.name}": ${err instanceof Error ? err.message : err}`);
           showToast(
-            err instanceof Error
-              ? err.message
-              : `Could not open "${chapter.name}" from disk.`
+            withCrashCode(
+              'KOMA-3004',
+              err instanceof Error
+                ? err.message
+                : `Could not open "${chapter.name}" from disk.`
+            )
           );
           return null;
         } finally {
@@ -1643,7 +1723,13 @@ export default function App() {
         }));
         setActiveView(ActiveView.Reader);
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Could not open those files.');
+        reportCrashCode('KOMA-3005', err);
+        showToast(
+          withCrashCode(
+            'KOMA-3005',
+            err instanceof Error ? err.message : 'Could not open those files.'
+          )
+        );
       } finally {
         setIsImporting(false);
         setImportStatus('');
@@ -1669,6 +1755,7 @@ export default function App() {
       const cbzItems = items.filter((i) => /\.(cbz|zip)$/i.test(i.name));
       const chapterImageItems = items.filter((i) => i.isImage && !i.isCoverImage);
 
+      const MAX_AUTO_NOVEL_BYTES = 64 * 1024 * 1024;
       const novelBatches: { items: WatchedFileItem[] }[] = [];
       const comicBatches: {
         items: WatchedFileItem[];
@@ -1676,15 +1763,24 @@ export default function App() {
         sourceType: 'cbz' | 'cbr' | 'pdf' | 'folder';
       }[] = [];
 
-      if (epubItems.length > 0) novelBatches.push({ items: epubItems });
+      // Parse each EPUB individually during watch scan (and skip oversized manga-EPUBs) to prevent OOM
+      for (const epubItem of epubItems) {
+        if ((epubItem.size || 0) <= MAX_AUTO_NOVEL_BYTES) {
+          novelBatches.push({ items: [epubItem] });
+        }
+      }
       const looksLikeComicImageFolder =
         chapterImageItems.length > 15 ||
         chapterImageItems.some((img) => img.relativePath.split('/').length >= 3);
       const hasComicArchive =
         pdfItems.length > 0 || cbrItems.length > 0 || cbzItems.length > 0;
-      if (textItems.length > 0 && !hasComicArchive && !looksLikeComicImageFolder) {
+      const safeTextItems = textItems.filter((t) => (t.size || 0) <= MAX_AUTO_NOVEL_BYTES);
+      if (safeTextItems.length > 0 && !hasComicArchive && !looksLikeComicImageFolder) {
+        const safeSiblingImages = chapterImageItems.filter(
+          (img) => (img.size || 0) <= 24 * 1024 * 1024
+        );
         novelBatches.push({
-          items: chapterImageItems.length > 0 ? [...textItems, ...chapterImageItems] : textItems,
+          items: safeSiblingImages.length > 0 ? [...safeTextItems, ...safeSiblingImages] : safeTextItems,
         });
       }
 
@@ -1868,10 +1964,17 @@ export default function App() {
 
       let coverFile: File | undefined;
       let customCoverUrl: string | undefined;
+      const MAX_SAFE_COVER_BYTES = 32 * 1024 * 1024;
       if (coverItems.length > 0) {
         try {
-          coverFile = await loadWatchedFileAsFile(coverItems[0]);
-          customCoverUrl = URL.createObjectURL(coverFile);
+          if ((coverItems[0].size || 0) <= MAX_SAFE_COVER_BYTES) {
+            const rawCover = await loadWatchedFileAsFile(coverItems[0]);
+            const thumbBlob = await downscaleCoverBlob(rawCover, 420);
+            coverFile = new File([thumbBlob], 'cover.webp', {
+              type: thumbBlob.type || rawCover.type || 'image/jpeg',
+            });
+            customCoverUrl = URL.createObjectURL(coverFile);
+          }
           for (const cItem of coverItems) {
             importedFingerprints.push(buildWatchFingerprint(cItem));
           }
@@ -1879,18 +1982,17 @@ export default function App() {
           // Ignore unreadable cover file
         }
       } else if (lazyDesktopComics && needCoverPeek && comicBatches.length > 0) {
-        // Peek ONLY the first chapter's first page + ComicInfo.xml for the shelf cover
+        // Peek ONLY via safe native disk CBZ reader or small loose folder image;
+        // never launch background WASM/PDF workers during startup watch indexing.
         const firstBatch = comicBatches[0];
-        const MAX_SAFE_PEEK_BYTES = 48 * 1024 * 1024;
         try {
           let peekedBlob: Blob | undefined;
           const firstItem = firstBatch.items[0];
           if (firstBatch.sourceType === 'folder') {
-            if ((firstItem.size || 0) <= MAX_SAFE_PEEK_BYTES) {
+            if ((firstItem.size || 0) <= MAX_SAFE_COVER_BYTES) {
               peekedBlob = await loadWatchedFileAsFile(firstItem);
             }
           } else if (firstBatch.sourceType === 'cbz') {
-            // Fast low-memory native ZIP central-directory peek (avoids loading entire archive)
             const nativePeek = await peekDesktopWatchCbz(firstItem.fullPath);
             if (nativePeek?.comicInfoXml && !comicInfo) {
               comicInfo = parseComicInfoXml(nativePeek.comicInfoXml) ?? undefined;
@@ -1905,52 +2007,13 @@ export default function App() {
                 ? 'image/webp'
                 : 'image/jpeg';
               peekedBlob = new Blob([copy], { type: mime });
-            } else if (!nativePeek && (firstItem.size || 0) <= MAX_SAFE_PEEK_BYTES) {
-              const archiveFile = await loadWatchedFileAsFile(firstItem);
-              const head = new Uint8Array(await archiveFile.slice(0, 4).arrayBuffer());
-              const isRarSig =
-                head.length >= 4 &&
-                head[0] === 0x52 &&
-                head[1] === 0x61 &&
-                head[2] === 0x72 &&
-                head[3] === 0x21;
-              const peek = isRarSig
-                ? await peekRarCoverAndMeta(archiveFile)
-                : await peekZipCoverAndMeta(archiveFile);
-              peekedBlob = peek.coverBlob;
-              if (!comicInfo && peek.comicInfo) comicInfo = peek.comicInfo;
-            }
-          } else if ((firstItem.size || 0) <= MAX_SAFE_PEEK_BYTES) {
-            const archiveFile = await loadWatchedFileAsFile(firstItem);
-            if (firstBatch.sourceType === 'pdf') {
-              peekedBlob = await peekPdfCover(archiveFile);
-            } else {
-              const head = new Uint8Array(await archiveFile.slice(0, 4).arrayBuffer());
-              const isRarSig =
-                head.length >= 4 &&
-                head[0] === 0x52 &&
-                head[1] === 0x61 &&
-                head[2] === 0x72 &&
-                head[3] === 0x21;
-              const isZipSig = head.length >= 2 && head[0] === 0x50 && head[1] === 0x4b;
-              if (isRarSig || (!isZipSig && firstBatch.sourceType === 'cbr')) {
-                const peek = await peekRarCoverAndMeta(archiveFile);
-                peekedBlob = peek.coverBlob;
-                if (!comicInfo && peek.comicInfo) comicInfo = peek.comicInfo;
-              } else {
-                const peek = await peekZipCoverAndMeta(archiveFile);
-                peekedBlob = peek.coverBlob;
-                if (!comicInfo && peek.comicInfo) comicInfo = peek.comicInfo;
-              }
             }
           }
           if (peekedBlob) {
-            coverFile =
-              peekedBlob instanceof File
-                ? peekedBlob
-                : new File([peekedBlob], 'cover.webp', {
-                    type: peekedBlob.type || 'image/jpeg',
-                  });
+            const thumbBlob = await downscaleCoverBlob(peekedBlob, 420);
+            coverFile = new File([thumbBlob], 'cover.webp', {
+              type: thumbBlob.type || peekedBlob.type || 'image/jpeg',
+            });
             customCoverUrl = URL.createObjectURL(coverFile);
           }
         } catch {
@@ -2043,8 +2106,27 @@ export default function App() {
           return;
         }
 
+        // Circuit-breaker: if the previous launch scan crashed mid-series, skip that series automatically
+        const previousBreadcrumb = loadIndexingBreadcrumb();
+        if (previousBreadcrumb?.seriesKey) {
+          markWatchSeriesSkipped(previousBreadcrumb.seriesKey, previousBreadcrumb.title);
+          setIndexingBreadcrumb(null);
+          reportCrashCode(
+            'KOMA-2001',
+            `Previous launch scan interrupted while indexing "${previousBreadcrumb.title}" (${previousBreadcrumb.seriesKey})`
+          );
+          showToast(
+            withCrashCode(
+              'KOMA-2001',
+              `Skipped "${previousBreadcrumb.title}" after an interrupted launch scan (use Scan Now to retry)`
+            )
+          );
+        }
+        const skippedSeriesMap = loadSkippedWatchSeries();
+
         const importedMap = loadImportedWatchMap();
         const freshFiles = bundle.files.filter((f) => {
+          if (f.seriesKey in skippedSeriesMap) return false;
           const fp = buildWatchFingerprint(f);
           if (!(fp in importedMap)) return true;
           // Self-heal: if a matching local series exists in library but this chapter is missing, re-queue it
@@ -2092,12 +2174,27 @@ export default function App() {
         let addedChaptersCount = 0;
         let updatedSeriesCount = 0;
         let lastTitle = '';
-        let pendingFingerprints: string[] = [];
-        let processedGroups = 0;
+        let firstCreatedSeries: Series | null = null;
+        let uiDirtyCount = 0;
+        let lastUiFlushAt = Date.now();
+
+        const flushSeriesUiBatch = (force = false) => {
+          if (uiDirtyCount === 0) return;
+          if (!force && uiDirtyCount < 6 && Date.now() - lastUiFlushAt < 450) return;
+          setSeriesList([...seriesListRef.current]);
+          uiDirtyCount = 0;
+          lastUiFlushAt = Date.now();
+        };
 
         try {
           for (const [seriesKey, group] of bySeries.entries()) {
             try {
+              setIndexingBreadcrumb({
+                seriesKey,
+                title: group.title,
+                startedAt: Date.now(),
+              });
+
               const normalizedGroupTitle = normalizeMatchKey(group.title);
               const preExistingSeries = seriesListRef.current.find(
                 (s) =>
@@ -2180,9 +2277,7 @@ export default function App() {
                   seriesListRef.current = seriesListRef.current.map((s) =>
                     s.id === existingSeries.id ? nextSeries : s
                   );
-                  setSeriesList((prev) =>
-                    prev.map((s) => (s.id === existingSeries.id ? nextSeries : s))
-                  );
+                  uiDirtyCount += 1;
                   if (nextSeries.isLocal) {
                     await persistLocalSeries(nextSeries);
                   }
@@ -2209,14 +2304,11 @@ export default function App() {
                 } else {
                   for (const u of parsed.objectUrls) URL.revokeObjectURL(u);
                 }
-
-                if (parsed.importedFingerprints.length > 0) {
-                  pendingFingerprints.push(...parsed.importedFingerprints);
-                }
               } else {
                 if (!parsed.baseSeries || parsed.chapters.length === 0) {
                   if (parsed.customCoverUrl) URL.revokeObjectURL(parsed.customCoverUrl);
                   for (const u of parsed.objectUrls) URL.revokeObjectURL(u);
+                  setIndexingBreadcrumb(null);
                   continue;
                 }
 
@@ -2242,7 +2334,7 @@ export default function App() {
 
                 localObjectUrlsRef.current.set(newSeries.id, parsed.objectUrls);
                 seriesListRef.current = [newSeries, ...seriesListRef.current];
-                setSeriesList((prev) => [newSeries, ...prev]);
+                uiDirtyCount += 1;
                 await persistLocalSeries(newSeries);
 
                 if (parsed.comicInfo?.tags && parsed.comicInfo.tags.length > 0) {
@@ -2260,44 +2352,45 @@ export default function App() {
                   }));
                 }
 
-                setReaderTarget((prev) =>
-                  prev.seriesId
-                    ? prev
-                    : {
-                        seriesId: newSeries.id,
-                        chapterId: newSeries.chapters[0].id,
-                        pageIndex: 0,
-                        pageRatio: 0,
-                        jumpNonce: prev.jumpNonce,
-                      }
-                );
-
+                if (!firstCreatedSeries) firstCreatedSeries = newSeries;
                 newSeriesCount += 1;
                 addedChaptersCount += newSeries.chapters.length;
                 lastTitle = newSeries.title;
-
-                if (parsed.importedFingerprints.length > 0) {
-                  pendingFingerprints.push(...parsed.importedFingerprints);
-                }
               }
 
-              processedGroups += 1;
-              if (pendingFingerprints.length >= 250 || processedGroups % 8 === 0) {
-                if (pendingFingerprints.length > 0) {
-                  markWatchFilesImported(pendingFingerprints);
-                  pendingFingerprints = [];
-                }
+              if (parsed.importedFingerprints.length > 0) {
+                markWatchFilesImported(parsed.importedFingerprints);
               }
-              // Yield between series so Chromium UI & GC stay smooth
-              await new Promise((resolve) => window.setTimeout(resolve, 25));
-            } catch {
+              setIndexingBreadcrumb(null);
+              flushSeriesUiBatch(false);
+
+              // Yield between series so Chromium UI, image decoder & GC stay responsive
+              await new Promise((resolve) => window.setTimeout(resolve, 35));
+            } catch (err) {
+              setIndexingBreadcrumb(null);
+              reportCrashCode(
+                'KOMA-2003',
+                `Series "${group.title}" (${seriesKey}): ${err instanceof Error ? err.message : err}`
+              );
               // Skip unreadable sub-group without halting remaining series
             }
           }
         } finally {
-          if (pendingFingerprints.length > 0) {
-            markWatchFilesImported(pendingFingerprints);
-            pendingFingerprints = [];
+          setIndexingBreadcrumb(null);
+          flushSeriesUiBatch(true);
+          if (firstCreatedSeries) {
+            const targetFallback = firstCreatedSeries;
+            setReaderTarget((prev) =>
+              prev.seriesId || targetFallback.chapters.length === 0
+                ? prev
+                : {
+                    seriesId: targetFallback.id,
+                    chapterId: targetFallback.chapters[0].id,
+                    pageIndex: 0,
+                    pageRatio: 0,
+                    jumpNonce: prev.jumpNonce,
+                  }
+            );
           }
         }
 
@@ -2324,8 +2417,14 @@ export default function App() {
           showToast('Watched folders scanned — no new readable chapters found');
         }
       } catch (err) {
+        reportCrashCode('KOMA-2002', err);
         if (!silent) {
-          showToast(err instanceof Error ? err.message : 'Unable to scan watched folders');
+          showToast(
+            withCrashCode(
+              'KOMA-2002',
+              err instanceof Error ? err.message : 'Unable to scan watched folders'
+            )
+          );
         }
       } finally {
         setIsImporting(false);
@@ -2371,6 +2470,7 @@ export default function App() {
 
   const handleScanWatchNow = useCallback(
     async (forceRootId?: string) => {
+      clearSkippedWatchSeries(forceRootId);
       if (forceRootId) {
         clearWatchFingerprintsForRoot(forceRootId);
       }
@@ -2393,7 +2493,7 @@ export default function App() {
           if (active) {
             void scanAndAutoImportWatchFolders({ silent: true, interactive: false });
           }
-        }, 450);
+        }, 1200);
       }
     });
 
@@ -3182,6 +3282,8 @@ export default function App() {
           </button>
         </div>
       )}
+
+      <CrashPopup />
 
       {toast && (
         <div
