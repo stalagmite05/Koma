@@ -10,7 +10,7 @@ if %errorlevel% neq 0 (
 )
 
 echo Installing dependencies...
-call npm install
+call npm install --legacy-peer-deps --no-audit --no-fund
 if %errorlevel% neq 0 (
   echo Dependency install failed.
   pause
