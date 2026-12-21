@@ -136,13 +136,17 @@ function isCoverStem(filename) {
   return COVER_IMAGE_STEM_RE.test(stem);
 }
 
-function isFileReadableNow(fullPath) {
+const ZIP_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+async function isFileReadableNow(fullPath) {
+  let fh;
   try {
-    const fd = fs.openSync(fullPath, 'r');
-    fs.closeSync(fd);
+    fh = await fs.promises.open(fullPath, 'r');
     return true;
   } catch {
     return false;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
   }
 }
 
@@ -165,6 +169,8 @@ async function walkWatchedFolder(rootDir) {
   if (!fs.existsSync(resolvedRoot)) return [];
   const results = [];
   let scannedCount = 0;
+  let lastProgressLogAt = 0;
+  let hitCap = false;
 
   async function walk(dir, depth) {
     if (depth > 8 || results.length >= MAX_WATCH_FILES) return;
@@ -175,18 +181,27 @@ async function walkWatchedFolder(rootDir) {
       return;
     }
 
-    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+    entries.sort((a, b) => ZIP_COLLATOR.compare(a.name, b.name));
 
     for (const entry of entries) {
-      if (results.length >= MAX_WATCH_FILES) break;
+      if (results.length >= MAX_WATCH_FILES) {
+        hitCap = true;
+        break;
+      }
       if (
         SKIPPED_HIDDEN_RE.test(entry.name) ||
         SKIPPED_WATCH_DIRS.has(entry.name.toLowerCase())
       ) {
         continue;
       }
+      // Explicitly skip symlinks/junctions to prevent Windows reparse-point loops or crashes
+      if (entry.isSymbolicLink()) continue;
+
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
+        if (depth === 0) {
+          setBootStep(`ipc:scan-subdir:${entry.name.slice(0, 120)}`);
+        }
         await walk(fullPath, depth + 1);
         continue;
       }
@@ -206,8 +221,8 @@ async function walkWatchedFolder(rootDir) {
         continue;
       }
       if (!stat || stat.size <= 0) continue;
-      // Only test exclusive file locks on files modified within the last 4 seconds
-      if (Date.now() - stat.mtimeMs < 4000 && !isFileReadableNow(fullPath)) continue;
+      // Only test file readability on files modified within the last 4 seconds
+      if (Date.now() - stat.mtimeMs < 4000 && !(await isFileReadableNow(fullPath))) continue;
 
       const relPath = path.relative(resolvedRoot, fullPath);
       const relParts = relPath.split(path.sep).filter(Boolean);
@@ -274,65 +289,119 @@ async function walkWatchedFolder(rootDir) {
       });
 
       scannedCount += 1;
-      if (scannedCount % 150 === 0) {
+      if (results.length - lastProgressLogAt >= 2000) {
+        lastProgressLogAt = results.length;
+        setBootStep(`ipc:scan-progress:${results.length} files`);
+      }
+      if (scannedCount % 120 === 0) {
         await new Promise((resolve) => setImmediate(resolve));
       }
     }
   }
 
   await walk(resolvedRoot, 0);
+  if (hitCap) {
+    appendCrashCode('KOMA-2004', `Watch scan reached ${MAX_WATCH_FILES} file limit on ${resolvedRoot}`);
+  }
   return results;
 }
 
-const activeWatchers = new Map();
-let watchDebounceTimer = null;
+// Lightweight polling replaces recursive fs.watch() to avoid native Windows/libuv
+// ReadDirectoryChangesW assertion crashes (src\win\fs-event.c) in Electron.
+const watchFolderSnapshots = new Map();
+let watchPollTimer = null;
+let isPollingWatchFolders = false;
+const WATCH_POLL_INTERVAL_MS = 45000;
 
 function notifyWatchChange(rootDir) {
-  if (watchDebounceTimer) clearTimeout(watchDebounceTimer);
-  watchDebounceTimer = setTimeout(() => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('koma:watch-folder-changed', { rootDir });
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('koma:watch-folder-changed', { rootDir });
+  }
+}
+
+async function computeQuickDirSignature(rootDir) {
+  try {
+    const entries = await fs.promises.readdir(rootDir, { withFileTypes: true });
+    let count = 0;
+    let maxMtime = 0;
+    const sampleNames = [];
+    for (const entry of entries) {
+      if (
+        SKIPPED_HIDDEN_RE.test(entry.name) ||
+        SKIPPED_WATCH_DIRS.has(entry.name.toLowerCase()) ||
+        entry.isSymbolicLink()
+      ) {
+        continue;
+      }
+      count += 1;
+      if (sampleNames.length < 200) sampleNames.push(entry.name);
+      try {
+        const st = await fs.promises.stat(path.join(rootDir, entry.name));
+        if (st.mtimeMs > maxMtime) maxMtime = Math.round(st.mtimeMs);
+      } catch {
+        // Ignore transient entry stat error
+      }
     }
-  }, 1800);
+    return `${count}:${maxMtime}:${sampleNames.join('|')}`;
+  } catch {
+    return null;
+  }
+}
+
+async function pollWatchedFolders() {
+  if (isPollingWatchFolders || isSafeModeActive || !mainWindow || mainWindow.isDestroyed()) return;
+  isPollingWatchFolders = true;
+  try {
+    const folders = readWatchFolders();
+    for (const dir of folders) {
+      const resolvedDir = path.resolve(dir);
+      if (path.parse(resolvedDir).root === resolvedDir) continue;
+      const sig = await computeQuickDirSignature(resolvedDir);
+      if (!sig) continue;
+      const prev = watchFolderSnapshots.get(resolvedDir);
+      watchFolderSnapshots.set(resolvedDir, sig);
+      if (prev && prev !== sig) {
+        notifyWatchChange(dir);
+      }
+    }
+  } finally {
+    isPollingWatchFolders = false;
+  }
+}
+
+function stopFolderWatchers() {
+  if (watchPollTimer) {
+    clearInterval(watchPollTimer);
+    watchPollTimer = null;
+  }
+  watchFolderSnapshots.clear();
 }
 
 function syncFolderWatchers() {
   const folders = readWatchFolders();
-  const desired = new Set(folders);
-
-  for (const [dir, watcher] of activeWatchers.entries()) {
-    if (!desired.has(dir)) {
-      try {
-        watcher.close();
-      } catch {
-        // Ignore close errors
-      }
-      activeWatchers.delete(dir);
-    }
+  const desired = new Set(folders.map((f) => path.resolve(f)));
+  for (const key of watchFolderSnapshots.keys()) {
+    if (!desired.has(key)) watchFolderSnapshots.delete(key);
   }
-
-  for (const dir of folders) {
-    if (activeWatchers.has(dir) || !fs.existsSync(dir)) continue;
-    const resolvedDir = path.resolve(dir);
-    // Avoid recursive OS-wide filesystem watchers on full drive roots (e.g. C:\, D:\, /)
-    if (path.parse(resolvedDir).root === resolvedDir) continue;
-    try {
-      const watcher = fs.watch(resolvedDir, { recursive: true }, (_eventType, filename) => {
-        if (typeof filename === 'string') {
-          const ext = path.extname(filename).toLowerCase();
-          if (TEMP_DOWNLOAD_EXTS.has(ext)) return;
-        }
-        notifyWatchChange(dir);
-      });
-      watcher.on('error', (err) => {
-        appendCrashCode('KOMA-2004', `fs.watch error on ${resolvedDir}: ${err?.message || err}`);
-        activeWatchers.delete(dir);
-      });
-      activeWatchers.set(dir, watcher);
-    } catch (err) {
-      appendCrashCode('KOMA-2004', `fs.watch failed on ${resolvedDir}: ${err?.message || err}`);
-      // Recursive fs.watch may fail on unsupported network mounts; manual/startup scan still works.
+  if (folders.length === 0 || isSafeModeActive) {
+    stopFolderWatchers();
+    return;
+  }
+  // Seed baseline snapshot without triggering a duplicate change event
+  void (async () => {
+    for (const dir of folders) {
+      const resolvedDir = path.resolve(dir);
+      if (path.parse(resolvedDir).root === resolvedDir) continue;
+      if (!watchFolderSnapshots.has(resolvedDir)) {
+        const sig = await computeQuickDirSignature(resolvedDir);
+        if (sig) watchFolderSnapshots.set(resolvedDir, sig);
+      }
     }
+  })();
+  if (!watchPollTimer) {
+    watchPollTimer = setInterval(() => {
+      void pollWatchedFolders();
+    }, WATCH_POLL_INTERVAL_MS);
   }
 }
 
@@ -507,17 +576,33 @@ function registerIpcHandlers() {
     syncFolderWatchers();
     return updated;
   });
+  let activeWatchScanPromise = null;
   ipcMain.handle('koma:scan-watch-folders', async () => {
-    setBootStep('ipc:scan-watch-folders:start');
-    const folders = readWatchFolders();
-    const files = [];
-    for (const dir of folders) {
-      setBootStep(`ipc:scan-dir:${dir}`);
-      const found = await walkWatchedFolder(dir);
-      files.push(...found);
-    }
-    setBootStep(`ipc:scan-watch-folders:done (${files.length} files)`);
-    return { folders, files };
+    if (activeWatchScanPromise) return activeWatchScanPromise;
+    activeWatchScanPromise = (async () => {
+      const scanStart = Date.now();
+      setBootStep('ipc:scan-watch-folders:start');
+      const folders = readWatchFolders();
+      const files = [];
+      try {
+        for (const dir of folders) {
+          setBootStep(`ipc:scan-dir:${dir}`);
+          const found = await walkWatchedFolder(dir);
+          for (let i = 0; i < found.length; i++) {
+            files.push(found[i]);
+          }
+          setBootStep(`ipc:scan-dir:done:${dir} (${found.length} files)`);
+        }
+      } catch (err) {
+        appendCrashCode('KOMA-2003', `scan-watch-folders failed: ${err?.stack || err}`);
+        return { folders, files: [] };
+      }
+      setBootStep(`ipc:scan-watch-folders:done (${files.length} files in ${Date.now() - scanStart}ms)`);
+      return { folders, files };
+    })().finally(() => {
+      activeWatchScanPromise = null;
+    });
+    return activeWatchScanPromise;
   });
   ipcMain.handle('koma:stat-watch-file', async (_event, filePath) => {
     if (typeof filePath !== 'string' || !filePath) {
@@ -618,8 +703,6 @@ function registerIpcHandlers() {
 
   ipcMain.handle('koma:get-safe-mode', () => isSafeModeActive);
 }
-
-const ZIP_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 async function peekCbzCoverAndMetaFromDisk(filePath) {
   let fh;
@@ -914,11 +997,24 @@ function getCrashLogPath() {
   return path.join(dir, 'crash.log');
 }
 
+const MAX_CRASH_LOG_BYTES = 2 * 1024 * 1024;
+
 function appendTrace(tag, message) {
   try {
     const dir = app.getPath('userData');
+    const logPath = getCrashLogPath();
     fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(getCrashLogPath(), `[${new Date().toISOString()}] [${tag}] ${message}\n`);
+    try {
+      const st = fs.statSync(logPath);
+      if (st.size > MAX_CRASH_LOG_BYTES) {
+        const buf = fs.readFileSync(logPath);
+        const tail = buf.subarray(Math.max(0, buf.length - 256 * 1024));
+        fs.writeFileSync(logPath, tail);
+      }
+    } catch {
+      // Log file may not exist yet
+    }
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] [${tag}] ${message}\n`);
   } catch {
     // Ignore log write failure
   }
@@ -1096,6 +1192,10 @@ process.on('unhandledRejection', (reason) => {
   );
 });
 
+process.on('warning', (warning) => {
+  appendTrace('WARN', `${warning.name}: ${warning.message}`);
+});
+
 // Read GPU preference before app is ready so hardware acceleration can be disabled cleanly
 try {
   const pref = readSafeModePref();
@@ -1122,6 +1222,7 @@ if (!gotSingleInstanceLock) {
 
   app.on('before-quit', () => {
     if (healthyBootTimer) clearTimeout(healthyBootTimer);
+    stopFolderWatchers();
     clearBootState();
     appendTrace('EXIT', 'before-quit');
   });
@@ -1199,14 +1300,7 @@ if (!gotSingleInstanceLock) {
 
   app.on('window-all-closed', () => {
     appendTrace('EXIT', 'window-all-closed');
-    for (const watcher of activeWatchers.values()) {
-      try {
-        watcher.close();
-      } catch {
-        // Ignore
-      }
-    }
-    activeWatchers.clear();
+    stopFolderWatchers();
     if (process.platform !== 'darwin') {
       app.quit();
     }
