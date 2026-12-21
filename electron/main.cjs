@@ -5,7 +5,9 @@ const { pathToFileURL } = require('url');
 
 const DIST_DIR = path.resolve(__dirname, '..', 'dist');
 const STATE_FILE = 'window-state.json';
-const ICON_PATH = path.resolve(__dirname, '..', 'public', 'pwa-512x512.png');
+const ICON_PATH = fs.existsSync(path.join(DIST_DIR, 'pwa-512x512.png'))
+  ? path.join(DIST_DIR, 'pwa-512x512.png')
+  : path.resolve(__dirname, '..', 'public', 'pwa-512x512.png');
 
 protocol.registerSchemesAsPrivileged([
   {

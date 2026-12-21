@@ -14,8 +14,8 @@
     "clean": "rm -rf dist release server.js",
     "lint": "tsc --noEmit",
     "desktop:dev": "electron .",
-    "desktop:exe": "npm run build && electron-builder --win --config electron-builder.yml",
-    "desktop:portable": "npm run build && electron-builder --win portable --config electron-builder.yml"
+    "desktop:exe": "npm run build && electron-builder --win --config electron-builder.yml --publish never",
+    "desktop:portable": "npm run build && electron-builder --win portable --config electron-builder.yml --publish never"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
