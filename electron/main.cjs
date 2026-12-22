@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, shell, utilityProcess } = require('electron');
+const { app, BrowserWindow, crashReporter, dialog, ipcMain, Menu, net, protocol, shell, utilityProcess } = require('electron');
 const { autoUpdater } = require('electron-updater');
 const fs = require('fs');
 const path = require('path');
@@ -269,6 +269,9 @@ function runIsolatedWatchScan(folders) {
       child = utilityProcess.fork(scannerScript, [], {
         serviceName: 'Koma Watch Scanner',
       });
+      child.on('spawn', () => {
+        appendTrace('STEP', `ipc:scanner:spawned (pid=${child.pid ?? 'unknown'})`);
+      });
       appendTrace('STEP', `ipc:scanner:forked (pid=${child.pid ?? 'pending'})`);
     } catch (err) {
       appendCrashCode('KOMA-2006', `Failed to fork watch scanner: ${err?.stack || err}`);
@@ -360,6 +363,7 @@ function runIsolatedWatchScan(folders) {
       skippedSubdirs,
       maxFiles: MAX_WATCH_FILES,
     });
+    appendTrace('STEP', 'ipc:scanner:message-sent');
   });
 }
 
@@ -988,8 +992,10 @@ function writeBootState(step) {
   try {
     const dir = app.getPath('userData');
     fs.mkdirSync(dir, { recursive: true });
+    const target = path.join(dir, BOOT_STATE_FILE);
+    const tmp = `${target}.tmp`;
     fs.writeFileSync(
-      path.join(dir, BOOT_STATE_FILE),
+      tmp,
       JSON.stringify({
         step,
         startedAt: Date.now(),
@@ -998,6 +1004,7 @@ function writeBootState(step) {
       }),
       'utf8'
     );
+    fs.renameSync(tmp, target);
   } catch {
     // Ignore non-fatal state write failure
   }
@@ -1189,6 +1196,18 @@ if (!gotSingleInstanceLock) {
   app.whenReady().then(async () => {
     app.setAppUserModelId('com.koma.reader');
     Menu.setApplicationMenu(null);
+
+    try {
+      crashReporter.start({
+        productName: 'Koma',
+        companyName: 'Koma',
+        submitURL: 'https://localhost/invalid',
+        uploadToServer: false,
+        ignoreSystemCrashHandler: false,
+      });
+    } catch {
+      // Ignore if crashReporter is unavailable
+    }
 
     const logPath = getCrashLogPath();
     appendTrace(

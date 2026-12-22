@@ -356,8 +356,23 @@ export default function App() {
     };
 
     (async () => {
-      const { seriesList: savedLocal, urlMap, customCovers, legacyMigrationIds } =
+      void setDesktopBootStep('renderer:mount');
+      const safeMode = await getDesktopSafeMode();
+      if (cancelled) return;
+      void setDesktopBootStep(safeMode ? 'renderer:idb:start:safe-mode' : 'renderer:idb:start');
+      const { seriesList: savedLocal, urlMap, customCovers, legacyMigrationIds, skippedIds } =
         await loadPersistedLocalSeries();
+      void setDesktopBootStep(
+        `renderer:idb:done (${savedLocal.length} series, ${customCovers.size} covers, ${legacyMigrationIds.length} legacy, ${skippedIds.length} skipped)`
+      );
+      if (skippedIds.length > 0) {
+        showToast(
+          withCrashCode(
+            'KOMA-4002',
+            `Skipped ${skippedIds.length} oversized saved ${skippedIds.length === 1 ? 'record' : 'records'} to prevent out-of-memory crash`
+          )
+        );
+      }
       if (cancelled) {
         urlMap.forEach((urls) => urls.forEach((u) => URL.revokeObjectURL(u)));
         customCovers.forEach((u) => URL.revokeObjectURL(u));
@@ -380,15 +395,18 @@ export default function App() {
           combined,
           customCovers
         );
-        for (const dupId of removedIds) {
-          void removePersistedLocalSeries(dupId);
-        }
-        for (const updated of updatedSeries) {
-          void persistLocalSeries(updated);
+        if (!safeMode) {
+          for (const dupId of removedIds) {
+            void removePersistedLocalSeries(dupId);
+          }
+          for (const updated of updatedSeries) {
+            void persistLocalSeries(updated);
+          }
         }
 
         seriesListRef.current = deduped;
         setSeriesList(deduped);
+        void setDesktopBootStep(`renderer:shelf-set (${deduped.length} series)`);
 
         const firstReadable = deduped.find((s) => s.isLocal && s.chapters.length > 0);
         if (firstReadable) {
@@ -406,8 +424,9 @@ export default function App() {
         }
       }
       setIsLocalHydrated(true);
+      void setDesktopBootStep('renderer:hydrated');
 
-      if (legacyMigrationIds.length > 0) {
+      if (!safeMode && legacyMigrationIds.length > 0) {
         pendingMigrationIdsRef.current = legacyMigrationIds;
         scheduleLegacyMigration();
       }

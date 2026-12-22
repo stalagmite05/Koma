@@ -106,32 +106,97 @@ async function urlToBlobIfObjectUrl(url: string): Promise<{ blob?: Blob; url?: s
   return { url };
 }
 
-function getAllFast<T>(tx: IDBTransaction, storeName: string): Promise<T[]> {
+const IDB_READING_KEY = 'koma_idb_reading_key_v1';
+const IDB_SKIP_KEYS_STORAGE = 'koma_idb_skip_keys_v1';
+
+export function loadSkippedIdbKeys(): string[] {
+  try {
+    const raw = localStorage.getItem(IDB_SKIP_KEYS_STORAGE);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((k): k is string => typeof k === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function addSkippedIdbKey(key: string): void {
+  if (!key) return;
+  try {
+    const current = new Set(loadSkippedIdbKeys());
+    current.add(key);
+    localStorage.setItem(IDB_SKIP_KEYS_STORAGE, JSON.stringify(Array.from(current)));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export function clearSkippedIdbKeys(): void {
+  try {
+    localStorage.removeItem(IDB_SKIP_KEYS_STORAGE);
+    localStorage.removeItem(IDB_READING_KEY);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function getAllKeysFast(db: IDBDatabase, storeName: string): Promise<IDBValidKey[]> {
   return new Promise((resolve) => {
-    if (!tx.objectStoreNames.contains(storeName)) {
+    if (!db.objectStoreNames.contains(storeName)) {
       resolve([]);
       return;
     }
-    const store = tx.objectStore(storeName);
     try {
-      const req = store.getAll();
-      req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as T[]) : []);
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).getAllKeys();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
       req.onerror = () => resolve([]);
     } catch {
-      const items: T[] = [];
-      const curReq = store.openCursor();
-      curReq.onsuccess = () => {
-        const cursor = curReq.result;
-        if (cursor) {
-          items.push(cursor.value as T);
-          cursor.continue();
-        } else {
-          resolve(items);
-        }
-      };
-      curReq.onerror = () => resolve(items);
+      resolve([]);
     }
   });
+}
+
+function getOneByKey<T>(
+  db: IDBDatabase,
+  storeName: string,
+  key: IDBValidKey
+): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    if (!db.objectStoreNames.contains(storeName)) {
+      resolve(undefined);
+      return;
+    }
+    try {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve(req.result as T | undefined);
+      req.onerror = () => resolve(undefined);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+function deleteOneByKey(db: IDBDatabase, storeName: string, key: IDBValidKey): Promise<void> {
+  return new Promise((resolve) => {
+    if (!db.objectStoreNames.contains(storeName)) {
+      resolve();
+      return;
+    }
+    try {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function yieldForGc(): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, 0));
 }
 
 async function readAllWithCursor<T>(
@@ -338,103 +403,159 @@ export async function loadPersistedLocalSeries(): Promise<{
   urlMap: Map<string, string[]>;
   customCovers: Map<string, string>;
   legacyMigrationIds: string[];
+  skippedIds: string[];
 }> {
   const urlMap = new Map<string, string[]>();
   const customCovers = new Map<string, string>();
   const legacyMigrationIds: string[] = [];
+  const skippedIds: string[] = [];
 
+  // Circuit-breaker: if a previous launch OOM'd (0xe0000008) while deserializing a single
+  // oversized IndexedDB record, auto-skip that record so Koma opens reliably.
+  try {
+    const interruptedKey = localStorage.getItem(IDB_READING_KEY);
+    if (interruptedKey) {
+      addSkippedIdbKey(interruptedKey);
+      localStorage.removeItem(IDB_READING_KEY);
+      reportCrashCode(
+        'KOMA-4002',
+        `Auto-skipped oversized saved record "${interruptedKey}" after previous out-of-memory crash`
+      );
+    }
+  } catch {
+    // Ignore localStorage failures
+  }
+
+  const skipSet = new Set(loadSkippedIdbKeys());
   let db: IDBDatabase | null = null;
   try {
     db = await openDb();
-    const storeNames = [STORE_SERIES];
-    if (db.objectStoreNames.contains(STORE_COVERS)) {
-      storeNames.push(STORE_COVERS);
-    }
+    const activeDb = db;
 
-    const tx = db.transaction(storeNames, 'readonly');
-    const [records, coverRows] = await Promise.all([
-      getAllFast<StoredSeriesRecord>(tx, STORE_SERIES),
-      getAllFast<{ seriesId: string; blob: Blob }>(tx, STORE_COVERS),
-    ]);
-    db.close();
-    db = null;
-
-    for (const row of coverRows) {
+    // Stream custom covers one key at a time (never store.getAll())
+    const coverKeys = await getAllKeysFast(activeDb, STORE_COVERS);
+    for (const key of coverKeys) {
+      const keyStr = String(key);
+      if (skipSet.has(`cover::${keyStr}`)) {
+        skippedIds.push(`cover::${keyStr}`);
+        continue;
+      }
+      try {
+        localStorage.setItem(IDB_READING_KEY, `cover::${keyStr}`);
+      } catch {
+        // Ignore
+      }
+      const row = await getOneByKey<{ seriesId: string; blob: Blob }>(activeDb, STORE_COVERS, key);
       if (row?.blob) {
         customCovers.set(row.seriesId, URL.createObjectURL(row.blob));
       }
+      try {
+        localStorage.removeItem(IDB_READING_KEY);
+      } catch {
+        // Ignore
+      }
     }
 
-    records.sort((a, b) => (b.savedAt ?? 0) - (a.savedAt ?? 0));
+    // Stream series records one key at a time so Chromium never allocates all legacy blobs at once
+    const seriesKeys = await getAllKeysFast(activeDb, STORE_SERIES);
+    const seriesList: Series[] = [];
 
-    const seriesList: Series[] = records.map((rec) => {
-      const createdUrls: string[] = [];
-      let coverUrl = rec.coverUrl ?? '';
-      if (rec.coverBlob) {
-        coverUrl = URL.createObjectURL(rec.coverBlob);
-        createdUrls.push(coverUrl);
+    for (const key of seriesKeys) {
+      const keyStr = String(key);
+      if (skipSet.has(keyStr)) {
+        skippedIds.push(keyStr);
+        continue;
       }
-
-      let needsLegacyMigration = false;
-
-      const chapters: Chapter[] = (rec.chapters ?? []).map((ch) => {
-        const isWatch = Boolean(ch.watchSource && ch.watchSource.files.length > 0);
-        const inlinePageCount = ch.pages?.length ?? 0;
-        const inlineBlockCount = ch.blocks?.length ?? 0;
-        const hasInlineData = inlinePageCount > 0 || inlineBlockCount > 0;
-
-        if (hasInlineData) {
-          needsLegacyMigration = true;
+      try {
+        localStorage.setItem(IDB_READING_KEY, keyStr);
+      } catch {
+        // Ignore
+      }
+      let rec = await getOneByKey<StoredSeriesRecord>(activeDb, STORE_SERIES, key);
+      if (rec) {
+        const createdUrls: string[] = [];
+        let coverUrl = rec.coverUrl ?? '';
+        if (rec.coverBlob) {
+          coverUrl = URL.createObjectURL(rec.coverBlob);
+          createdUrls.push(coverUrl);
         }
 
-        const estimatedPages =
-          ch.estimatedPages ?? (inlinePageCount > 0 ? inlinePageCount : undefined);
+        let needsLegacyMigration = false;
+        const chapters: Chapter[] = (rec.chapters ?? []).map((ch) => {
+          const isWatch = Boolean(ch.watchSource && ch.watchSource.files.length > 0);
+          const inlinePageCount = ch.pages?.length ?? 0;
+          const inlineBlockCount = ch.blocks?.length ?? 0;
+          const hasInlineData = inlinePageCount > 0 || inlineBlockCount > 0;
 
-        return {
-          id: ch.id,
-          name: ch.name,
-          subtitle: ch.subtitle,
-          contentType: ch.contentType,
-          pages: [],
-          blocks: undefined,
-          footnotes: ch.footnotes,
-          wordCount: ch.wordCount,
-          illustrationCount: ch.illustrationCount,
-          sourceType: ch.sourceType,
-          watchSource: ch.watchSource,
-          estimatedPages,
-          hasPersistedMedia: !isWatch && (Boolean(ch.externalMedia) || hasInlineData),
-        };
-      });
+          if (hasInlineData) {
+            needsLegacyMigration = true;
+          }
 
-      if (needsLegacyMigration) {
-        legacyMigrationIds.push(rec.id);
+          const estimatedPages =
+            ch.estimatedPages ?? (inlinePageCount > 0 ? inlinePageCount : undefined);
+
+          return {
+            id: ch.id,
+            name: ch.name,
+            subtitle: ch.subtitle,
+            contentType: ch.contentType,
+            pages: [],
+            blocks: undefined,
+            footnotes: ch.footnotes,
+            wordCount: ch.wordCount,
+            illustrationCount: ch.illustrationCount,
+            sourceType: ch.sourceType,
+            watchSource: ch.watchSource,
+            estimatedPages,
+            hasPersistedMedia: !isWatch && (Boolean(ch.externalMedia) || hasInlineData),
+          };
+        });
+
+        if (needsLegacyMigration) {
+          legacyMigrationIds.push(rec.id);
+        }
+
+        urlMap.set(rec.id, createdUrls);
+
+        seriesList.push({
+          id: rec.id,
+          mediaType: rec.mediaType,
+          title: rec.title,
+          author: rec.author,
+          formatLabel: rec.formatLabel,
+          coverUrl,
+          chapters,
+          description: rec.description,
+          isLocal: true,
+          addedAt: rec.savedAt,
+          defaultDirection: rec.defaultDirection,
+          volume: rec.volume,
+          watchKey: rec.watchKey,
+        });
+
+        // Release inline legacy blobs immediately before reading the next record
+        rec = undefined;
       }
 
-      urlMap.set(rec.id, createdUrls);
+      try {
+        localStorage.removeItem(IDB_READING_KEY);
+      } catch {
+        // Ignore
+      }
+      await yieldForGc();
+    }
 
-      return {
-        id: rec.id,
-        mediaType: rec.mediaType,
-        title: rec.title,
-        author: rec.author,
-        formatLabel: rec.formatLabel,
-        coverUrl,
-        chapters,
-        description: rec.description,
-        isLocal: true,
-        addedAt: rec.savedAt,
-        defaultDirection: rec.defaultDirection,
-        volume: rec.volume,
-        watchKey: rec.watchKey,
-      };
-    });
-
-    return { seriesList, urlMap, customCovers, legacyMigrationIds };
+    seriesList.sort((a, b) => (b.addedAt ?? 0) - (a.addedAt ?? 0));
+    return { seriesList, urlMap, customCovers, legacyMigrationIds, skippedIds };
   } catch (err) {
     reportCrashCode('KOMA-4002', err);
-    return { seriesList: [], urlMap, customCovers, legacyMigrationIds };
+    return { seriesList: [], urlMap, customCovers, legacyMigrationIds, skippedIds };
   } finally {
+    try {
+      localStorage.removeItem(IDB_READING_KEY);
+    } catch {
+      // Ignore
+    }
     db?.close();
   }
 }
@@ -543,13 +664,20 @@ export async function migrateLegacySeriesMedia(seriesIds: string[]): Promise<voi
 
     for (const seriesId of seriesIds) {
       try {
-        const rec = await new Promise<StoredSeriesRecord | undefined>((resolve) => {
-          const tx = activeDb.transaction(STORE_SERIES, 'readonly');
-          const req = tx.objectStore(STORE_SERIES).get(seriesId);
-          req.onsuccess = () => resolve(req.result as StoredSeriesRecord | undefined);
-          req.onerror = () => resolve(undefined);
-        });
-        if (!rec) continue;
+        try {
+          localStorage.setItem(IDB_READING_KEY, seriesId);
+        } catch {
+          // Ignore
+        }
+        const rec = await getOneByKey<StoredSeriesRecord>(activeDb, STORE_SERIES, seriesId);
+        if (!rec) {
+          try {
+            localStorage.removeItem(IDB_READING_KEY);
+          } catch {
+            // Ignore
+          }
+          continue;
+        }
 
         let changed = false;
         const cleanedChapters: StoredChapter[] = [];
@@ -608,11 +736,29 @@ export async function migrateLegacySeriesMedia(seriesIds: string[]): Promise<voi
         }
       } catch {
         // Continue remaining records
+      } finally {
+        try {
+          localStorage.removeItem(IDB_READING_KEY);
+        } catch {
+          // Ignore
+        }
       }
       await new Promise((resolve) => window.setTimeout(resolve, 25));
     }
   } catch {
     // Ignore non-fatal background migration failures
+  } finally {
+    db?.close();
+  }
+}
+
+export async function deletePersistedLocalSeriesRecord(seriesId: string): Promise<void> {
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDb();
+    await deleteOneByKey(db, STORE_SERIES, seriesId);
+  } catch {
+    // Ignore
   } finally {
     db?.close();
   }
