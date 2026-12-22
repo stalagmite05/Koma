@@ -124,15 +124,23 @@ export async function importCbrFiles(
   onProgress?.('Loading RAR extractor…');
   const wasmBinary = await getUnrarWasm();
 
+  const MAX_CBR_BYTES = 256 * 1024 * 1024;
   for (let cIdx = 0; cIdx < sortedFiles.length; cIdx++) {
     const file = sortedFiles[cIdx];
+    if (file.size > MAX_CBR_BYTES) {
+      throw new Error(
+        `[KOMA-3001] "${file.name}" is too large to extract safely in memory (max 256 MB).`
+      );
+    }
     onProgress?.(`Extracting ${file.name} (${cIdx + 1}/${sortedFiles.length})…`);
-    const data = await file.arrayBuffer();
+    let data: ArrayBuffer | null = await file.arrayBuffer();
 
     const extractor = await createExtractorFromData({
       wasmBinary,
       data,
     });
+    // Release raw ArrayBuffer once WASM extractor holds its copy
+    data = null;
 
     const list = extractor.getFileList();
     const allHeaders = [...list.fileHeaders].filter((h) => !h.flags.directory);
@@ -161,7 +169,7 @@ export async function importCbrFiles(
     });
 
     const pages: ComicPage[] = [];
-    const extractedEntries: { name: string; bytes: Uint8Array }[] = [];
+    const extractedEntries: { name: string; bytes: Uint8Array | null }[] = [];
 
     for (const item of extracted.files) {
       if (!item.fileHeader.flags.directory && item.extraction) {
@@ -176,19 +184,29 @@ export async function importCbrFiles(
 
     for (let pIdx = 0; pIdx < extractedEntries.length; pIdx++) {
       const entry = extractedEntries[pIdx];
-      const copy = new Uint8Array(entry.bytes);
-      const blob = new Blob([copy], { type: mimeFromName(entry.name) });
-      const url = URL.createObjectURL(blob);
-      objectUrls.push(url);
-      const dims = await measureImageBlobDimensions(blob, url);
-      pages.push({
-        id: nextUniqueId(`cbr-${cIdx}-${pIdx}`),
-        name: entry.name.split(/[/\\]/).pop() || entry.name,
-        url,
-        width: dims.width,
-        height: dims.height,
-        alt: `${stripExtension(file.name)} page ${pIdx + 1}`,
-      });
+      if (!entry.bytes) continue;
+      try {
+        const copy = new Uint8Array(entry.bytes);
+        // Release reference to the extracted WASM buffer immediately after copying
+        entry.bytes = null;
+        const blob = new Blob([copy], { type: mimeFromName(entry.name) });
+        const url = URL.createObjectURL(blob);
+        objectUrls.push(url);
+        const dims = await measureImageBlobDimensions(blob, url);
+        pages.push({
+          id: nextUniqueId(`cbr-${cIdx}-${pIdx}`),
+          name: entry.name.split(/[/\\]/).pop() || entry.name,
+          url,
+          width: dims.width,
+          height: dims.height,
+          alt: `${stripExtension(file.name)} page ${pIdx + 1}`,
+        });
+      } catch {
+        entry.bytes = null;
+      }
+      if ((pIdx + 1) % 8 === 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
     }
 
     if (pages.length > 0) {
@@ -249,8 +267,17 @@ export async function importPdfFiles(
   const objectUrls: string[] = [];
   const chapters: Chapter[] = [];
 
+  const MAX_PDF_BYTES = 160 * 1024 * 1024;
+  const MAX_PDF_RENDER_PAGES = 300;
+  const MAX_PDF_CANVAS_DIM = 2400;
+
   for (let cIdx = 0; cIdx < sortedFiles.length; cIdx++) {
     const file = sortedFiles[cIdx];
+    if (file.size > MAX_PDF_BYTES) {
+      throw new Error(
+        `[KOMA-3001] "${file.name}" is too large to render safely in memory (max 160 MB).`
+      );
+    }
     onProgress?.(`Opening ${file.name}…`);
     const data = new Uint8Array(await file.arrayBuffer());
     const loadingTask = pdfjsLib.getDocument({ data });
@@ -258,39 +285,57 @@ export async function importPdfFiles(
 
     try {
       const pdf = await loadingTask.promise;
-      for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
-        onProgress?.(`Rendering ${file.name} — page ${pageNum} / ${pdf.numPages}…`);
-        const page = await pdf.getPage(pageNum);
-        const baseViewport = page.getViewport({ scale: 1 });
-        const targetScale = Math.min(2.0, Math.max(1.25, 1400 / Math.max(1, baseViewport.width)));
-        const viewport = page.getViewport({ scale: targetScale });
+      const totalPages = Math.min(pdf.numPages, MAX_PDF_RENDER_PAGES);
+      for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+        onProgress?.(`Rendering ${file.name} — page ${pageNum} / ${totalPages}…`);
+        let page: Awaited<ReturnType<typeof pdf.getPage>> | null = null;
+        let canvas: HTMLCanvasElement | null = null;
+        try {
+          page = await pdf.getPage(pageNum);
+          const baseViewport = page.getViewport({ scale: 1 });
+          const desiredScale = Math.min(2.0, Math.max(1.0, 1400 / Math.max(1, baseViewport.width)));
+          const maxDimScale = Math.min(
+            MAX_PDF_CANVAS_DIM / Math.max(1, baseViewport.width),
+            MAX_PDF_CANVAS_DIM / Math.max(1, baseViewport.height)
+          );
+          const targetScale = Math.max(0.25, Math.min(desiredScale, maxDimScale));
+          const viewport = page.getViewport({ scale: targetScale });
 
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(viewport.width);
-        canvas.height = Math.round(viewport.height);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) continue;
+          canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(viewport.width));
+          canvas.height = Math.max(1, Math.round(viewport.height));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) continue;
 
-        await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+          await page.render({ canvas, canvasContext: ctx, viewport }).promise;
 
-        const blob = await new Promise<Blob | null>((resolve) =>
-          canvas.toBlob((b) => resolve(b), 'image/webp', 0.9)
-        );
-        canvas.width = 0;
-        canvas.height = 0;
-        page.cleanup?.();
-        if (!blob) continue;
+          const blob = await new Promise<Blob | null>((resolve) =>
+            canvas!.toBlob((b) => resolve(b), 'image/webp', 0.88)
+          );
+          if (!blob) continue;
 
-        const url = URL.createObjectURL(blob);
-        objectUrls.push(url);
-        pages.push({
-          id: nextUniqueId(`pdf-${cIdx}-${pageNum}`),
-          name: `page_${String(pageNum).padStart(3, '0')}.webp`,
-          url,
-          width: Math.round(viewport.width),
-          height: Math.round(viewport.height),
-          alt: `${stripExtension(file.name)} page ${pageNum}`,
-        });
+          const url = URL.createObjectURL(blob);
+          objectUrls.push(url);
+          pages.push({
+            id: nextUniqueId(`pdf-${cIdx}-${pageNum}`),
+            name: `page_${String(pageNum).padStart(3, '0')}.webp`,
+            url,
+            width: Math.round(viewport.width),
+            height: Math.round(viewport.height),
+            alt: `${stripExtension(file.name)} page ${pageNum}`,
+          });
+        } catch {
+          // Skip unrenderable page safely
+        } finally {
+          if (canvas) {
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+          page?.cleanup?.();
+        }
+        if (pageNum % 4 === 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 0));
+        }
       }
     } finally {
       await loadingTask.destroy().catch(() => {});

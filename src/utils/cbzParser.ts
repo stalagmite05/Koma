@@ -282,20 +282,27 @@ export async function importLocalFiles(
       const pages: ComicPage[] = [];
       for (let pIdx = 0; pIdx < entryNames.length; pIdx++) {
         const entryName = entryNames[pIdx];
-        const rawBytes = await zip.files[entryName].async('blob');
-        const typedBlob = new Blob([rawBytes], { type: mimeFromName(entryName) });
-        const url = URL.createObjectURL(typedBlob);
-        objectUrls.push(url);
-        const dims = await measureImageBlobDimensions(typedBlob, url);
-        const shortName = entryName.split('/').pop() || entryName;
-        pages.push({
-          id: `${file.name}-p-${pIdx}`,
-          name: shortName,
-          url,
-          width: dims.width,
-          height: dims.height,
-          alt: `${stripExtension(file.name)} page ${pIdx + 1}`,
-        });
+        try {
+          const rawBytes = await zip.files[entryName].async('blob');
+          const typedBlob = new Blob([rawBytes], { type: mimeFromName(entryName) });
+          const url = URL.createObjectURL(typedBlob);
+          objectUrls.push(url);
+          const dims = await measureImageBlobDimensions(typedBlob, url);
+          const shortName = entryName.split('/').pop() || entryName;
+          pages.push({
+            id: `${file.name}-p-${pIdx}`,
+            name: shortName,
+            url,
+            width: dims.width,
+            height: dims.height,
+            alt: `${stripExtension(file.name)} page ${pIdx + 1}`,
+          });
+        } catch {
+          // Skip unreadable page entry without failing the entire chapter
+        }
+        if ((pIdx + 1) % 10 === 0) {
+          await new Promise((resolve) => window.setTimeout(resolve, 0));
+        }
       }
 
       chapters.push({

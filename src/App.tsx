@@ -86,7 +86,6 @@ import { parseComicInfoXml, type ParsedComicInfo } from './utils/comicInfo';
 import {
   loadChapterMedia,
   loadPersistedLocalSeries,
-  migrateLegacySeriesMedia,
   persistCustomCover,
   persistLocalSeries,
   removePersistedLocalSeries,
@@ -161,12 +160,21 @@ function normalizeMatchKey(value: string): string {
 
 async function downscaleCoverBlob(blob: Blob, maxWidth = 420): Promise<Blob> {
   if (typeof document === 'undefined') return blob;
+  // Never decode oversized images into huge full-res RGBA bitmaps during thumbnailing
+  if (blob.size > 12 * 1024 * 1024) return blob;
   const maxHeight = Math.round(maxWidth * 1.6);
 
   if (typeof createImageBitmap === 'function') {
     let bitmap: ImageBitmap | null = null;
     try {
-      bitmap = await createImageBitmap(blob);
+      try {
+        bitmap = await createImageBitmap(blob, {
+          resizeWidth: maxWidth,
+          resizeQuality: 'medium',
+        });
+      } catch {
+        bitmap = await createImageBitmap(blob);
+      }
       const { width, height } = bitmap;
       if (width <= 0 || height <= 0) return blob;
       if (width <= maxWidth && height <= maxHeight && blob.size <= 350 * 1024) {
@@ -334,26 +342,13 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
   }, []);
 
-  const pendingMigrationIdsRef = useRef<string[]>([]);
+  // Track series whose chapter blobs still live inline in legacy IndexedDB format so we never
+  // run an OOM-prone automatic startup migration or accidentally overwrite their inline chapters.
+  const legacySeriesIdsRef = useRef<Set<string>>(new Set());
 
   // Hydrate lightweight series metadata and covers from IndexedDB in a single pass on startup
   useEffect(() => {
     let cancelled = false;
-    let migrationTimer: number | null = null;
-
-    const scheduleLegacyMigration = () => {
-      if (cancelled || pendingMigrationIdsRef.current.length === 0) return;
-      migrationTimer = window.setTimeout(() => {
-        if (cancelled) return;
-        if (watchScanInFlightRef.current) {
-          scheduleLegacyMigration();
-          return;
-        }
-        const ids = pendingMigrationIdsRef.current;
-        pendingMigrationIdsRef.current = [];
-        void migrateLegacySeriesMedia(ids);
-      }, 3000);
-    };
 
     (async () => {
       void setDesktopBootStep('renderer:mount');
@@ -362,6 +357,7 @@ export default function App() {
       void setDesktopBootStep(safeMode ? 'renderer:idb:start:safe-mode' : 'renderer:idb:start');
       const { seriesList: savedLocal, urlMap, customCovers, legacyMigrationIds, skippedIds } =
         await loadPersistedLocalSeries();
+      legacySeriesIdsRef.current = new Set(legacyMigrationIds);
       void setDesktopBootStep(
         `renderer:idb:done (${savedLocal.length} series, ${customCovers.size} covers, ${legacyMigrationIds.length} legacy, ${skippedIds.length} skipped)`
       );
@@ -396,11 +392,16 @@ export default function App() {
           customCovers
         );
         if (!safeMode) {
+          const legacySet = legacySeriesIdsRef.current;
           for (const dupId of removedIds) {
-            void removePersistedLocalSeries(dupId);
+            if (!legacySet.has(dupId)) {
+              void removePersistedLocalSeries(dupId);
+            }
           }
           for (const updated of updatedSeries) {
-            void persistLocalSeries(updated);
+            if (!legacySet.has(updated.id)) {
+              void persistLocalSeries(updated);
+            }
           }
         }
 
@@ -425,18 +426,10 @@ export default function App() {
       }
       setIsLocalHydrated(true);
       void setDesktopBootStep('renderer:hydrated');
-
-      if (!safeMode && legacyMigrationIds.length > 0) {
-        pendingMigrationIdsRef.current = legacyMigrationIds;
-        scheduleLegacyMigration();
-      }
     })();
 
     return () => {
       cancelled = true;
-      if (migrationTimer !== null) {
-        window.clearTimeout(migrationTimer);
-      }
     };
   }, []);
 
@@ -1790,10 +1783,21 @@ export default function App() {
     async (
       items: WatchedFileItem[],
       onBatchProgress?: (completed: number, total: number) => void,
-      options?: { lazyDesktopComics?: boolean; needCoverPeek?: boolean; fallbackTitle?: string }
+      options?: {
+        lazyDesktopComics?: boolean;
+        needCoverPeek?: boolean;
+        fallbackTitle?: string;
+        tracePrefix?: string;
+      }
     ) => {
       const lazyDesktopComics = options?.lazyDesktopComics ?? isDesktopApp();
       const needCoverPeek = options?.needCoverPeek ?? true;
+      const tracePrefix = options?.tracePrefix;
+      const traceStep = async (suffix: string) => {
+        if (tracePrefix) {
+          await setDesktopBootStep(`${tracePrefix}:${suffix}`);
+        }
+      };
 
       const coverItems = items.filter((i) => i.isImage && i.isCoverImage);
       const epubItems = items.filter((i) => /\.epub$/i.test(i.name));
@@ -1803,7 +1807,7 @@ export default function App() {
       const cbzItems = items.filter((i) => /\.(cbz|zip)$/i.test(i.name));
       const chapterImageItems = items.filter((i) => i.isImage && !i.isCoverImage);
 
-      const MAX_AUTO_NOVEL_BYTES = 64 * 1024 * 1024;
+      const MAX_AUTO_NOVEL_BYTES = 12 * 1024 * 1024;
       const novelBatches: { items: WatchedFileItem[] }[] = [];
       const comicBatches: {
         items: WatchedFileItem[];
@@ -1811,10 +1815,15 @@ export default function App() {
         sourceType: 'cbz' | 'cbr' | 'pdf' | 'folder';
       }[] = [];
 
-      // Parse each EPUB individually during watch scan (and skip oversized manga-EPUBs) to prevent OOM
+      // Parse each EPUB individually during watch scan (skip oversized files >12 MB to prevent OOM)
       for (const epubItem of epubItems) {
         if ((epubItem.size || 0) <= MAX_AUTO_NOVEL_BYTES) {
           novelBatches.push({ items: [epubItem] });
+        } else {
+          reportCrashCode(
+            'KOMA-2003',
+            `Skipped oversized EPUB during auto-scan (${epubItem.name}: ${epubItem.size} bytes)`
+          );
         }
       }
       const looksLikeComicImageFolder =
@@ -1822,10 +1831,20 @@ export default function App() {
         chapterImageItems.some((img) => img.relativePath.split('/').length >= 3);
       const hasComicArchive =
         pdfItems.length > 0 || cbrItems.length > 0 || cbzItems.length > 0;
-      const safeTextItems = textItems.filter((t) => (t.size || 0) <= MAX_AUTO_NOVEL_BYTES);
+      const safeTextItems: WatchedFileItem[] = [];
+      for (const t of textItems) {
+        if ((t.size || 0) <= MAX_AUTO_NOVEL_BYTES) {
+          safeTextItems.push(t);
+        } else {
+          reportCrashCode(
+            'KOMA-2003',
+            `Skipped oversized text novel during auto-scan (${t.name}: ${t.size} bytes)`
+          );
+        }
+      }
       if (safeTextItems.length > 0 && !hasComicArchive && !looksLikeComicImageFolder) {
         const safeSiblingImages = chapterImageItems.filter(
-          (img) => (img.size || 0) <= 24 * 1024 * 1024
+          (img) => (img.size || 0) <= 8 * 1024 * 1024
         );
         novelBatches.push({
           items: safeSiblingImages.length > 0 ? [...safeTextItems, ...safeSiblingImages] : safeTextItems,
@@ -1884,9 +1903,11 @@ export default function App() {
       const FILE_LOAD_CHUNK_SIZE = 2;
 
       // 1. Parse light novels (EPUB / TXT / MD) directly — small & split into chapters internally
-      for (const batch of novelBatches) {
+      for (let novelIdx = 0; novelIdx < novelBatches.length; novelIdx++) {
+        const batch = novelBatches[novelIdx];
         completedSteps += 1;
         onBatchProgress?.(completedSteps, Math.max(1, totalSteps));
+        await traceStep(`novel:${novelIdx + 1}/${novelBatches.length}`);
         try {
           const fileObjs: File[] = [];
           for (let i = 0; i < batch.items.length; i += FILE_LOAD_CHUNK_SIZE) {
@@ -1897,6 +1918,7 @@ export default function App() {
               await new Promise((resolve) => window.setTimeout(resolve, 12));
             }
           }
+          await traceStep(`novel-parse:${novelIdx + 1}/${novelBatches.length}`);
           const res = await parseFilesToResult(fileObjs);
           if (!baseSeries) baseSeries = res.series;
           if (!comicInfo && 'comicInfo' in res) {
@@ -1910,10 +1932,17 @@ export default function App() {
         } catch {
           // Leave failed/incomplete files unmarked so they retry on next scan
         }
+        if (novelIdx + 1 < novelBatches.length) {
+          await new Promise((resolve) => window.setTimeout(resolve, 25));
+        }
+      }
+      if (novelBatches.length > 0) {
+        await traceStep('novel-done');
       }
 
       // 2. Desktop watch folders: index comic chapters lazily on disk without unpacking full archives
       if (lazyDesktopComics && comicBatches.length > 0) {
+        await traceStep(`lazy-index:${comicBatches.length}`);
         comicBatches.sort((a, b) =>
           naturalCompare(a.items[0]?.chapterName || '', b.items[0]?.chapterName || '')
         );
@@ -2012,11 +2041,13 @@ export default function App() {
 
       let coverFile: File | undefined;
       let customCoverUrl: string | undefined;
-      const MAX_SAFE_COVER_BYTES = 32 * 1024 * 1024;
+      const MAX_SAFE_COVER_BYTES = 12 * 1024 * 1024;
       if (coverItems.length > 0) {
+        await traceStep('cover-file');
         try {
           if ((coverItems[0].size || 0) <= MAX_SAFE_COVER_BYTES) {
             const rawCover = await loadWatchedFileAsFile(coverItems[0]);
+            await traceStep('cover-downscale');
             const thumbBlob = await downscaleCoverBlob(rawCover, 420);
             coverFile = new File([thumbBlob], 'cover.webp', {
               type: thumbBlob.type || rawCover.type || 'image/jpeg',
@@ -2029,10 +2060,12 @@ export default function App() {
         } catch {
           // Ignore unreadable cover file
         }
+        await traceStep('cover-done');
       } else if (lazyDesktopComics && needCoverPeek && comicBatches.length > 0) {
         // Peek ONLY via safe native disk CBZ reader or small loose folder image;
         // never launch background WASM/PDF workers during startup watch indexing.
         const firstBatch = comicBatches[0];
+        await traceStep(`cover-peek:${firstBatch.sourceType}`);
         try {
           let peekedBlob: Blob | undefined;
           const firstItem = firstBatch.items[0];
@@ -2058,6 +2091,7 @@ export default function App() {
             }
           }
           if (peekedBlob) {
+            await traceStep('cover-downscale');
             const thumbBlob = await downscaleCoverBlob(peekedBlob, 420);
             coverFile = new File([thumbBlob], 'cover.webp', {
               type: thumbBlob.type || peekedBlob.type || 'image/jpeg',
@@ -2067,6 +2101,7 @@ export default function App() {
         } catch {
           // Cover peek is best-effort; fallback below keeps series usable
         }
+        await traceStep('cover-done');
       }
 
       if (!baseSeries && combinedChapters.length > 0) {
@@ -2242,7 +2277,7 @@ export default function App() {
                 title: group.title,
                 startedAt: Date.now(),
               });
-              void setDesktopBootStep(`indexing:${group.title}`);
+              await setDesktopBootStep(`indexing:${group.title}`);
 
               const normalizedGroupTitle = normalizeMatchKey(group.title);
               const preExistingSeries = seriesListRef.current.find(
@@ -2268,6 +2303,7 @@ export default function App() {
                   lazyDesktopComics: isDesktopApp(),
                   needCoverPeek: !hasCoverAlready,
                   fallbackTitle: group.title,
+                  tracePrefix: `indexing:${group.title}`,
                 }
               );
 
@@ -2301,6 +2337,7 @@ export default function App() {
                   const oldCustom = customCoverUrlsRef.current.get(existingSeries.id);
                   if (oldCustom) URL.revokeObjectURL(oldCustom);
                   customCoverUrlsRef.current.set(existingSeries.id, parsed.customCoverUrl);
+                  await setDesktopBootStep(`indexing:${group.title}:persist-cover`);
                   await persistCustomCover(existingSeries.id, parsed.coverFile);
                 }
 
@@ -2327,7 +2364,8 @@ export default function App() {
                     s.id === existingSeries.id ? nextSeries : s
                   );
                   uiDirtyCount += 1;
-                  if (nextSeries.isLocal) {
+                  if (nextSeries.isLocal && !legacySeriesIdsRef.current.has(nextSeries.id)) {
+                    await setDesktopBootStep(`indexing:${group.title}:persist-series`);
                     await persistLocalSeries(nextSeries);
                   }
                   if (uniqueNewChapters.length > 0) {
@@ -2378,12 +2416,14 @@ export default function App() {
 
                 if (parsed.coverFile && parsed.customCoverUrl) {
                   customCoverUrlsRef.current.set(newSeries.id, parsed.customCoverUrl);
+                  await setDesktopBootStep(`indexing:${group.title}:persist-cover`);
                   await persistCustomCover(newSeries.id, parsed.coverFile);
                 }
 
                 localObjectUrlsRef.current.set(newSeries.id, parsed.objectUrls);
                 seriesListRef.current = [newSeries, ...seriesListRef.current];
                 uiDirtyCount += 1;
+                await setDesktopBootStep(`indexing:${group.title}:persist-series`);
                 await persistLocalSeries(newSeries);
 
                 if (parsed.comicInfo?.tags && parsed.comicInfo.tags.length > 0) {
@@ -2411,6 +2451,7 @@ export default function App() {
                 markWatchFilesImported(parsed.importedFingerprints);
               }
               setIndexingBreadcrumb(null);
+              await setDesktopBootStep(`indexing:${group.title}:done`);
               flushSeriesUiBatch(false);
 
               // Yield between series so Chromium UI, image decoder & GC stay responsive
@@ -2520,7 +2561,9 @@ export default function App() {
 
   const handleScanWatchNow = useCallback(
     async (forceRootId?: string) => {
-      clearSkippedWatchSeries(forceRootId);
+      if (!loadIndexingBreadcrumb()) {
+        clearSkippedWatchSeries(forceRootId);
+      }
       if (forceRootId) {
         clearWatchFingerprintsForRoot(forceRootId);
       }

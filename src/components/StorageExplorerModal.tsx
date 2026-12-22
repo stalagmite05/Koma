@@ -103,19 +103,31 @@ async function exportChapterFile(seriesId: string, seriesTitle: string, chapter:
       return;
     }
 
+    const MAX_EXPORT_CBZ_BYTES = 300 * 1024 * 1024;
+    let exportBytes = 0;
     const zip = new JSZip();
     for (let i = 0; i < pages.length; i++) {
       const page = pages[i];
       try {
         const res = await fetch(page.url);
         const blob = await res.blob();
+        exportBytes += blob.size;
+        if (exportBytes > MAX_EXPORT_CBZ_BYTES) {
+          throw new Error('Chapter is too large to export safely as a single CBZ (max 300 MB).');
+        }
         const extMatch = (page.name || '').match(/\.([a-z0-9]+)$/i);
         const mimeExt = blob.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
         const ext = extMatch ? extMatch[1] : mimeExt;
         const filename = `${String(i + 1).padStart(4, '0')}.${ext}`;
         zip.file(filename, blob);
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('too large to export')) {
+          throw err;
+        }
         // Skip unreadable page
+      }
+      if ((i + 1) % 8 === 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
       }
     }
     const out = await zip.generateAsync({ type: 'blob' });

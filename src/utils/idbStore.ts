@@ -591,17 +591,14 @@ export async function loadChapterMedia(
 
     // Legacy fallback if record still lives inline inside STORE_SERIES before background migration finishes
     if (!storedPages && !storedBlocks && db.objectStoreNames.contains(STORE_SERIES)) {
-      const seriesRec = await new Promise<StoredSeriesRecord | undefined>((resolve) => {
-        const tx = db.transaction(STORE_SERIES, 'readonly');
-        const req = tx.objectStore(STORE_SERIES).get(seriesId);
-        req.onsuccess = () => resolve(req.result as StoredSeriesRecord | undefined);
-        req.onerror = () => resolve(undefined);
-      });
+      let seriesRec = await getOneByKey<StoredSeriesRecord>(db, STORE_SERIES, seriesId);
       const legacyCh = seriesRec?.chapters.find((c) => c.id === chapterId);
       if (legacyCh) {
         storedPages = legacyCh.pages;
         storedBlocks = legacyCh.blocks;
       }
+      // Drop reference to the full series record immediately after extracting the requested chapter
+      seriesRec = undefined;
     }
 
     db.close();
@@ -830,47 +827,65 @@ export async function getStoredSeriesSizeMap(): Promise<{
   const seriesBytes = new Map<string, number>();
   const chapterBytes = new Map<string, number>();
   let totalBytes = 0;
+  let db: IDBDatabase | null = null;
 
   try {
-    const db = await openDb();
-    const records: StoredSeriesRecord[] = [];
-    const mediaByKey = new Map<string, StoredChapterMediaRecord>();
-    const coverRows: { seriesId: string; blob: Blob }[] = [];
+    db = await openDb();
+    const activeDb = db;
 
-    await readAllWithCursor<StoredSeriesRecord>(db, STORE_SERIES, (r) => records.push(r));
-    await readAllWithCursor<StoredChapterMediaRecord>(db, STORE_CHAPTER_MEDIA, (m) =>
-      mediaByKey.set(m.key, m)
-    );
-    await readAllWithCursor<{ seriesId: string; blob: Blob }>(db, STORE_COVERS, (c) =>
-      coverRows.push(c)
-    );
-    db.close();
-
-    for (const rec of records) {
-      let sBytes = rec.coverBlob?.size ?? 0;
-      for (const ch of rec.chapters) {
-        const external = ch.externalMedia ? mediaByKey.get(`${rec.id}::${ch.id}`) : undefined;
-        let chBytes = measureStoredChapterBytes(
-          external ? external.pages : ch.pages,
-          external ? external.blocks : ch.blocks
-        );
-        if (chBytes === 0 && ch.watchSource) {
-          chBytes = ch.watchSource.files.reduce((acc, f) => acc + (f.size || 0), 0);
-        }
-        chapterBytes.set(`${rec.id}:${ch.id}`, chBytes);
-        sBytes += chBytes;
+    // Measure external chapter_media records one key at a time (never keep media blobs in RAM)
+    const externalChapterBytes = new Map<string, number>();
+    const mediaKeys = await getAllKeysFast(activeDb, STORE_CHAPTER_MEDIA);
+    for (const key of mediaKeys) {
+      let m = await getOneByKey<StoredChapterMediaRecord>(activeDb, STORE_CHAPTER_MEDIA, key);
+      if (m) {
+        externalChapterBytes.set(m.key, measureStoredChapterBytes(m.pages, m.blocks));
+        m = undefined;
       }
-      seriesBytes.set(rec.id, sBytes);
-      totalBytes += sBytes;
+      await yieldForGc();
     }
 
-    for (const row of coverRows) {
-      const sz = row.blob?.size ?? 0;
-      seriesBytes.set(row.seriesId, (seriesBytes.get(row.seriesId) ?? 0) + sz);
-      totalBytes += sz;
+    // Measure local_series one key at a time so legacy inline blobs are released immediately
+    const seriesKeys = await getAllKeysFast(activeDb, STORE_SERIES);
+    for (const key of seriesKeys) {
+      let rec = await getOneByKey<StoredSeriesRecord>(activeDb, STORE_SERIES, key);
+      if (rec) {
+        let sBytes = rec.coverBlob?.size ?? 0;
+        for (const ch of rec.chapters ?? []) {
+          const extKey = `${rec.id}::${ch.id}`;
+          let chBytes =
+            ch.externalMedia && externalChapterBytes.has(extKey)
+              ? externalChapterBytes.get(extKey)!
+              : measureStoredChapterBytes(ch.pages, ch.blocks);
+          if (chBytes === 0 && ch.watchSource) {
+            chBytes = ch.watchSource.files.reduce((acc, f) => acc + (f.size || 0), 0);
+          }
+          chapterBytes.set(`${rec.id}:${ch.id}`, chBytes);
+          sBytes += chBytes;
+        }
+        seriesBytes.set(rec.id, sBytes);
+        totalBytes += sBytes;
+        rec = undefined;
+      }
+      await yieldForGc();
+    }
+
+    // Measure custom_covers one key at a time
+    const coverKeys = await getAllKeysFast(activeDb, STORE_COVERS);
+    for (const key of coverKeys) {
+      let row = await getOneByKey<{ seriesId: string; blob: Blob }>(activeDb, STORE_COVERS, key);
+      if (row) {
+        const sz = row.blob?.size ?? 0;
+        seriesBytes.set(row.seriesId, (seriesBytes.get(row.seriesId) ?? 0) + sz);
+        totalBytes += sz;
+        row = undefined;
+      }
+      await yieldForGc();
     }
   } catch {
     // Ignore errors
+  } finally {
+    db?.close();
   }
 
   return { seriesBytes, chapterBytes, totalBytes };
@@ -893,20 +908,21 @@ export async function persistCustomCover(seriesId: string, blob: Blob): Promise<
 
 export async function loadCustomCovers(): Promise<Map<string, string>> {
   const result = new Map<string, string>();
+  let db: IDBDatabase | null = null;
   try {
-    const db = await openDb();
-    const rows: { seriesId: string; blob: Blob }[] = [];
-    await readAllWithCursor<{ seriesId: string; blob: Blob }>(db, STORE_COVERS, (row) =>
-      rows.push(row)
-    );
-    db.close();
-    for (const row of rows) {
-      if (row.blob) {
+    db = await openDb();
+    const coverKeys = await getAllKeysFast(db, STORE_COVERS);
+    for (const key of coverKeys) {
+      const row = await getOneByKey<{ seriesId: string; blob: Blob }>(db, STORE_COVERS, key);
+      if (row?.blob) {
         result.set(row.seriesId, URL.createObjectURL(row.blob));
       }
+      await yieldForGc();
     }
   } catch {
     // Ignore errors
+  } finally {
+    db?.close();
   }
   return result;
 }

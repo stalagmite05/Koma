@@ -57,23 +57,37 @@ function readWindowState() {
   return fallback;
 }
 
+function writeJsonAtomic(filePath, data, pretty = false) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const raw = JSON.stringify(data, null, pretty ? 2 : undefined);
+  const tmp = `${filePath}.tmp`;
+  try {
+    fs.writeFileSync(tmp, raw, 'utf8');
+    fs.renameSync(tmp, filePath);
+  } catch {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // Ignore temp cleanup errors
+    }
+    fs.writeFileSync(filePath, raw, 'utf8');
+  }
+}
+
 function saveWindowState(win) {
   if (!win || win.isDestroyed()) return;
   try {
     const isMaximized = win.isMaximized();
     const bounds = isMaximized ? win.getNormalBounds() : win.getBounds();
     const file = path.join(app.getPath('userData'), STATE_FILE);
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        width: bounds.width,
-        height: bounds.height,
-        x: bounds.x,
-        y: bounds.y,
-        isMaximized,
-      }),
-      'utf8'
-    );
+    writeJsonAtomic(file, {
+      width: bounds.width,
+      height: bounds.height,
+      x: bounds.x,
+      y: bounds.y,
+      isMaximized,
+    });
   } catch {
     // Ignore non-fatal disk write errors.
   }
@@ -114,7 +128,7 @@ function saveWatchFolders(folders) {
   try {
     const file = path.join(app.getPath('userData'), WATCH_FILE);
     const unique = dedupeWatchFolders(folders);
-    fs.writeFileSync(file, JSON.stringify(unique, null, 2), 'utf8');
+    writeJsonAtomic(file, unique, true);
     return unique;
   } catch {
     return folders;
@@ -149,10 +163,9 @@ function readSkippedWatchSubdirs() {
 
 function saveSkippedWatchSubdirs(list) {
   try {
-    const dir = app.getPath('userData');
-    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(app.getPath('userData'), SKIPPED_SUBDIRS_FILE);
     const unique = dedupeWatchFolders(list);
-    fs.writeFileSync(path.join(dir, SKIPPED_SUBDIRS_FILE), JSON.stringify(unique, null, 2), 'utf8');
+    writeJsonAtomic(file, unique, true);
     return unique;
   } catch {
     return list;
@@ -591,14 +604,14 @@ function registerIpcHandlers() {
       throw new Error('[KOMA-2005] File is outside watched manga folders');
     }
     const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
-    const safeLength = Math.min(24 * 1024 * 1024, Math.max(0, Math.floor(Number(length) || 0)));
+    const safeLength = Math.min(8 * 1024 * 1024, Math.max(0, Math.floor(Number(length) || 0)));
     if (safeLength === 0) return new Uint8Array(0);
     const fh = await fs.promises.open(resolved, 'r');
     try {
       setBootStep(`ipc:read-range:${path.basename(resolved)}@${safeOffset}`);
       const buf = Buffer.alloc(safeLength);
       const { bytesRead } = await fh.read(buf, 0, safeLength, safeOffset);
-      return Uint8Array.from(buf.subarray(0, bytesRead));
+      return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + bytesRead));
     } catch (err) {
       appendCrashCode('KOMA-3003', `range read failed (${resolved}): ${err?.message || err}`);
       throw err;
@@ -633,14 +646,14 @@ function registerIpcHandlers() {
       throw new Error('[KOMA-2005] File is outside watched manga folders');
     }
     const stat = await fs.promises.stat(resolved);
-    if (stat.size > 256 * 1024 * 1024) {
-      appendCrashCode('KOMA-3001', `read-watch-file > 256 MB: ${resolved} (${stat.size} bytes)`);
+    if (stat.size > 32 * 1024 * 1024) {
+      appendCrashCode('KOMA-3001', `read-watch-file > 32 MB: ${resolved} (${stat.size} bytes)`);
       throw new Error('[KOMA-3001] Archive too large for single IPC read; use chunked reader.');
     }
     try {
       setBootStep(`ipc:read-file:${path.basename(resolved)} (${stat.size}B)`);
       const buf = await fs.promises.readFile(resolved);
-      return new Uint8Array(buf);
+      return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
     } catch (err) {
       appendCrashCode('KOMA-3003', `read-watch-file failed (${resolved}): ${err?.message || err}`);
       throw err;
@@ -699,7 +712,7 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
       cdSize === 0xffffffff ||
       cdOffset === 0xffffffff ||
       cdSize <= 0 ||
-      cdSize > 32 * 1024 * 1024 ||
+      cdSize > 8 * 1024 * 1024 ||
       cdOffset + cdSize > fileSize
     ) {
       return null;
@@ -763,15 +776,15 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
         IMAGE_EXTS.has(ext) &&
         !name.toLowerCase().includes('__macosx') &&
         compressedSize > 0 &&
-        compressedSize <= 32 * 1024 * 1024 &&
-        uncompressedSize <= 64 * 1024 * 1024
+        compressedSize <= 12 * 1024 * 1024 &&
+        uncompressedSize <= 16 * 1024 * 1024
       ) {
         imageEntries.push({
           name,
           method,
           compressedSize,
           localHeaderOffset,
-          maxOutputLength: 64 * 1024 * 1024,
+          maxOutputLength: 16 * 1024 * 1024,
         });
       }
     }
@@ -793,7 +806,7 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
       if (entry.method === 0) return compBuf;
       if (entry.method === 8) {
         return zlib.inflateRawSync(compBuf, {
-          maxOutputLength: entry.maxOutputLength || 64 * 1024 * 1024,
+          maxOutputLength: entry.maxOutputLength || 16 * 1024 * 1024,
         });
       }
       return null;
@@ -817,7 +830,9 @@ async function peekCbzCoverAndMetaFromDisk(filePath) {
       try {
         const imgBuf = await extractEntry(first);
         if (imgBuf) {
-          coverBytes = Uint8Array.from(imgBuf);
+          coverBytes = new Uint8Array(
+            imgBuf.buffer.slice(imgBuf.byteOffset, imgBuf.byteOffset + imgBuf.byteLength)
+          );
           coverName = first.name;
         }
       } catch {
@@ -990,21 +1005,13 @@ function readBootState() {
 
 function writeBootState(step) {
   try {
-    const dir = app.getPath('userData');
-    fs.mkdirSync(dir, { recursive: true });
-    const target = path.join(dir, BOOT_STATE_FILE);
-    const tmp = `${target}.tmp`;
-    fs.writeFileSync(
-      tmp,
-      JSON.stringify({
-        step,
-        startedAt: Date.now(),
-        version: app.getVersion(),
-        safeMode: isSafeModeActive,
-      }),
-      'utf8'
-    );
-    fs.renameSync(tmp, target);
+    const target = path.join(app.getPath('userData'), BOOT_STATE_FILE);
+    writeJsonAtomic(target, {
+      step,
+      startedAt: Date.now(),
+      version: app.getVersion(),
+      safeMode: isSafeModeActive,
+    });
   } catch {
     // Ignore non-fatal state write failure
   }
@@ -1037,10 +1044,8 @@ function readSafeModePref() {
 
 function writeSafeModePref(patch) {
   try {
-    const dir = app.getPath('userData');
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, SAFE_MODE_FLAG_FILE);
-    fs.writeFileSync(file, JSON.stringify({ ...readSafeModePref(), ...patch }), 'utf8');
+    const file = path.join(app.getPath('userData'), SAFE_MODE_FLAG_FILE);
+    writeJsonAtomic(file, { ...readSafeModePref(), ...patch });
   } catch {
     // Ignore write failure
   }

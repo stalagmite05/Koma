@@ -539,9 +539,22 @@ export async function scanWatchFolders(interactive = false): Promise<WatchScanBu
   return { folders, files, supported: true };
 }
 
-const MAX_WATCH_READ_BYTES = 1536 * 1024 * 1024; // 1.5 GB safety guard
-const WATCH_CHUNK_BYTES = 12 * 1024 * 1024; // 12 MB IPC chunk size
-const SINGLE_IPC_READ_LIMIT = 24 * 1024 * 1024;
+const MAX_WATCH_READ_BYTES = 512 * 1024 * 1024; // 512 MB safety guard
+const WATCH_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB IPC chunk size
+const SINGLE_IPC_READ_LIMIT = 8 * 1024 * 1024;
+
+function toOwnedUint8Array(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes as Uint8Array<ArrayBuffer>;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy;
+}
 
 export async function loadWatchedFileAsFile(
   item: Pick<
@@ -557,7 +570,7 @@ export async function loadWatchedFileAsFile(
     const knownSize = stat?.size ?? item.size ?? 0;
     if (knownSize > MAX_WATCH_READ_BYTES) {
       reportCrashCode('KOMA-3001', `${item.name} (${knownSize} bytes)`);
-      throw new Error(`[KOMA-3001] "${item.name}" is too large to open safely in memory.`);
+      throw new Error(`[KOMA-3001] "${item.name}" is too large to open safely in memory (max 512 MB).`);
     }
 
     if (knownSize > SINGLE_IPC_READ_LIMIT && stat) {
@@ -566,9 +579,7 @@ export async function loadWatchedFileAsFile(
         const len = Math.min(WATCH_CHUNK_BYTES, knownSize - offset);
         const chunk = await readDesktopWatchFileRange(item.fullPath, offset, len);
         if (chunk.byteLength === 0) break;
-        const copy = new Uint8Array(chunk.byteLength);
-        copy.set(chunk);
-        parts.push(copy);
+        parts.push(toOwnedUint8Array(chunk));
         if (offset + WATCH_CHUNK_BYTES < knownSize) {
           await new Promise((resolve) => window.setTimeout(resolve, 4));
         }
@@ -576,9 +587,7 @@ export async function loadWatchedFileAsFile(
       file = new File(parts, item.name, { lastModified: stat.mtimeMs || item.mtimeMs });
     } else {
       const bytes = await readDesktopWatchFile(item.fullPath);
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      file = new File([copy], item.name, { lastModified: item.mtimeMs });
+      file = new File([toOwnedUint8Array(bytes)], item.name, { lastModified: item.mtimeMs });
     }
   }
 

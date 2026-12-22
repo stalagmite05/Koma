@@ -712,6 +712,12 @@ async function parseEpubFile(
   file: File,
   onProgress?: (msg: string) => void
 ): Promise<ParsedNovelResult> {
+  const MAX_EPUB_BYTES = 128 * 1024 * 1024;
+  if (file.size > MAX_EPUB_BYTES) {
+    throw new Error(
+      `[KOMA-3001] "${file.name}" is too large to unpack safely in memory (max 128 MB).`
+    );
+  }
   onProgress?.(`Opening ${file.name}...`);
   const zip = await JSZip.loadAsync(file);
   const objectUrls: string[] = [];
